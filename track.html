@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Track your food boxes · Fyshwick Dispatch</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./track.mjs"></script>
+</head>
+<body>
+  <header><div class="top"><span class="brand">Fyshwick Dispatch</span></div></header>
+  <main>
+    <section class="hero"><h1>Track your food boxes</h1><p id="address">Canberra delivery</p></section>
+    <section class="card narrow" id="tracking">
+      <h2 id="order">Checking your link</h2>
+      <p id="tracking-notice" role="status" aria-live="polite"></p>
+      <div id="locations" class="stack"></div>
+      <div id="boxes"></div>
+    </section>
+  </main>
+</body>
+</html>

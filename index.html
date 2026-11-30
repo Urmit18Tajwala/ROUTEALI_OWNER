@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>Owner portal · Fyshwick Dispatch</title>
+  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body data-portal="owner">
+  <header><div class="top"><a class="brand" href="./">Fyshwick Dispatch</a><div id="session"></div></div></header>
+  <main>
+    <section class="hero"><h1 id="page-title">Owner portal</h1><p>Plan deliveries and manage staff, routes and proof of delivery.</p></section>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <div id="app"><p class="muted">Loading sign-in…</p></div>
+    <noscript>Enable JavaScript to use Fyshwick Dispatch.</noscript>
+  </main>
+</body>
+</html>
