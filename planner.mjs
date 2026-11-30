@@ -147,15 +147,18 @@ const estimatedTimes = points => points.map(a => points.map(b => {
   return Math.round(kilometres * 1.25 / 35 * 3600);
 }));
 
-async function timesFor(groups, options) {
+async function timesFor(groups, options, useWarehouse) {
+  const withWarehouseIndex = matrix => useWarehouse ? matrix :
+    [Array(matrix.length + 1).fill(0), ...matrix.map(row => [0, ...row])];
   if (options.sample) {
-    const points = [{lat: -35.332, lon: 149.175}, ...groups.map((_, i) => ({
+    const points = groups.map((_, i) => ({
       lat: -35.332 + Math.cos(i * 2.4) * (i % 19 + 2) / 280,
       lon: 149.175 + Math.sin(i * 2.4) * (i % 19 + 2) / 250
-    }))];
-    return {matrix: estimatedTimes(points), mode: 'sample'};
+    }));
+    if (useWarehouse) points.unshift({lat: -35.332, lon: 149.175});
+    return {matrix: withWarehouseIndex(estimatedTimes(points)), mode: 'sample'};
   }
-  const places = [{address: DEPOT, point: options.depotCoordinates}, ...groups];
+  const places = useWarehouse ? [{address: DEPOT, point: options.depotCoordinates}, ...groups] : groups;
   const points = [];
   const missing = [];
   for (const place of places) {
@@ -174,9 +177,9 @@ async function timesFor(groups, options) {
   if (missing.length) {
     throw new Error(`Missing verified coordinates or address matches for ${missing.length} stop(s): ${missing.slice(0, 6).join(' · ')}. Configure address lookup or add Latitude and Longitude to Excel and configure the warehouse pin.`);
   }
-  if (options.routerUrl) return {matrix: await roadTimes(points, options.routerUrl), mode: 'roads'};
+  if (options.routerUrl) return {matrix: withWarehouseIndex(await roadTimes(points, options.routerUrl)), mode: 'roads'};
   if (!options.useEstimates) throw new Error('Configure road routing or explicitly allow estimated travel times.');
-  return {matrix: estimatedTimes(points), mode: 'estimate'};
+  return {matrix: withWarehouseIndex(estimatedTimes(points)), mode: 'estimate'};
 }
 
 export async function planRun(boxes, options) {
@@ -184,7 +187,11 @@ export async function planRun(boxes, options) {
     throw new Error('Enter a driver count between 1 and 11.');
   }
   const groups = groupBoxes(boxes);
-  const {matrix, mode} = await timesFor(groups, options);
+  return planStops(groups, options, Boolean(options.returnDepot));
+}
+
+async function planStops(groups, options, useWarehouse) {
+  const {matrix, mode} = await timesFor(groups, options, useWarehouse);
   const stops = groups.flatMap((group, index) => {
     const loads = [];
     for (let start = 0; start < group.boxes.length; start += CAPACITY) {
@@ -200,8 +207,10 @@ export async function planRun(boxes, options) {
     for (const route of drafts) {
       for (const [index, stop] of stops.entries()) {
         const reload = stop.boxes.length > route.spare;
-        if (reload && !options.reload) continue;
-        const travel = reload ? matrix[route.current][0] + 600 + matrix[0][stop.position] : matrix[route.current][stop.position];
+        if (reload && (!options.reload || !useWarehouse)) continue;
+        const firstDelivery = route.current === 0;
+        const travel = reload ? matrix[route.current][0] + 600 + matrix[0][stop.position]
+          : firstDelivery ? 0 : matrix[route.current][stop.position];
         const finish = route.seconds + travel + 180 + (options.returnDepot ? matrix[stop.position][0] : 0);
         if (!best || finish < best.finish || (finish === best.finish && travel < best.travel)) {
           best = {route, index, reload, travel, finish};
@@ -209,6 +218,8 @@ export async function planRun(boxes, options) {
       }
     }
     if (!best) {
+      // Resolve the warehouse only when the customer-only plan cannot fit the boxes.
+      if (options.reload && !useWarehouse) return planStops(groups, options, true);
       const remaining = stops.reduce((count, stop) => count + stop.boxes.length, 0);
       throw new Error(`${remaining} boxes could not be assigned. Increase the driver count or enable reloads.`);
     }
@@ -240,7 +251,7 @@ export async function planRun(boxes, options) {
       eventKinds: route.eventKinds, boxCount: Object.keys(route.boxes).length
     };
   });
-  return {routes, mode, stopCount: groups.length, boxCount: boxes.length};
+  return {routes, mode, stopCount: groups.length, boxCount: groups.reduce((count, group) => count + group.boxes.length, 0)};
 }
 
 function addDepot(route, kind) {

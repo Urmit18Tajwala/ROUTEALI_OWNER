@@ -1,5 +1,5 @@
 import {firebaseConfig, routingConfig} from './config.js';
-import {DEPOT, parseRows, planRun, sampleBoxes} from './planner.mjs';
+import {parseRows, planRun} from './planner.mjs';
 
 const app = document.querySelector('#app');
 const title = document.querySelector('#page-title');
@@ -192,28 +192,25 @@ function staffDesk(role) {
 
   if (owner) {
     const upload = document.querySelector('#create-run');
-    const create = (button, sample) => act(button, async () => {
+    const create = button => act(button, async () => {
       if (!upload.reportValidity()) return;
       const values = new FormData(upload);
-      let boxes;
-      say(sample ? 'Preparing 200 sample boxes…' : 'Reading the workbook and planning routes…');
-      if (sample) boxes = sampleBoxes();
-      else {
-        const file = values.get('workbook');
-        if (!file?.size || !file.name.toLowerCase().endsWith('.xlsx')) throw new Error('Choose an Excel .xlsx file.');
-        if (file.size > 5000000) throw new Error('Choose an Excel file under 5 MB.');
-        const xlsx = await import('https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs');
-        const book = xlsx.read(await file.arrayBuffer(), {type: 'array', sheetRows: 503, sheets: 0});
-        const rows = xlsx.utils.sheet_to_json(book.Sheets[book.SheetNames[0]], {header: 1, raw: false, defval: ''});
-        boxes = parseRows(rows);
-      }
+      say('Reading the workbook and planning routes…');
+      const file = values.get('workbook');
+      if (!file?.size || !file.name.toLowerCase().endsWith('.xlsx')) throw new Error('Choose an Excel .xlsx file.');
+      if (file.size > 5000000) throw new Error('Choose an Excel file under 5 MB.');
+      const xlsx = await import('https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs');
+      const book = xlsx.read(await file.arrayBuffer(), {type: 'array', sheetRows: 503, sheets: 0});
+      const rows = xlsx.utils.sheet_to_json(book.Sheets[book.SheetNames[0]], {header: 1, raw: false, defval: ''});
+      const boxes = parseRows(rows);
       const plan = await planRun(boxes, {
-        ...routingConfig, sample, drivers: Number(values.get('drivers')),
-        reload: values.has('reload'), returnDepot: values.has('return-depot'), useEstimates: values.has('estimates')
+        ...routingConfig, drivers: Number(values.get('drivers')),
+        reload: values.has('reload'),
+        returnDepot: values.has('return-depot'), useEstimates: values.has('estimates')
       });
       if (!active) return;
       const runRef = dbApi.doc(collection('runs'));
-      const name = String(values.get('run-name')).trim() || (sample ? 'Sample run' : 'Delivery run') + ' · ' + time(new Date());
+      const name = String(values.get('run-name')).trim() || 'Delivery run' + ' · ' + time(new Date());
       const batch = dbApi.writeBatch(db);
       batch.set(runRef, {name, createdAt: serverTime(), mode: plan.mode,
         boxCount: plan.boxCount, stopCount: plan.stopCount});
@@ -227,8 +224,7 @@ function staffDesk(role) {
       await batch.commit();
       if (active) say('Run created. Assign drivers before releasing routes.');
     });
-    upload.onsubmit = event => { event.preventDefault(); create(event.submitter, false); };
-    document.querySelector('#make-sample').onclick = event => create(event.currentTarget, true);
+    upload.onsubmit = event => { event.preventDefault(); create(event.submitter); };
     const memberForm = document.querySelector('#member-form');
     memberForm.onsubmit = event => {
       event.preventDefault();
@@ -456,11 +452,10 @@ function ownerTools() {
     + '<label>Excel workbook <input name="workbook" type="file" accept=".xlsx"></label>'
     + '<p><a href="' + esc(templateUrl) + '" download>Download Excel template</a></p>'
     + '<label>Available drivers <input name="drivers" type="number" min="1" max="11" value="10" required></label>'
-    + '<label><input type="checkbox" name="reload" checked>Allow Fyshwick reloads</label>'
+    + '<label><input type="checkbox" name="reload">Allow Fyshwick reloads</label>'
     + '<label><input type="checkbox" name="return-depot">Finish at the warehouse</label>'
     + '<label><input type="checkbox" name="estimates">Allow estimated travel times</label>'
-    + '<div class="row"><button type="submit">Upload and plan</button>'
-    + '<button type="button" class="secondary" id="make-sample">Plan 200 sample boxes</button></div></form>'
+    + '<div class="row"><button type="submit">Upload and plan</button></div></form>'
     + '<section class="card"><h2>Staff access</h2><p class="muted">Create an email/password user in Firebase Authentication, then paste their UID.</p>'
     + '<form id="member-form"><label>Firebase user UID <input name="uid" maxlength="128" required></label>'
     + '<label>Display name <input name="name" maxlength="100" required></label><label>Role <select name="role">'
@@ -573,7 +568,7 @@ function driverDesk(uid) {
     const route = activeRoute;
     const processed = Object.keys(events).filter(id => route.eventKinds[id] === 'box').length;
     details.innerHTML = '<section class="card"><h2>Route ' + route.number + '</h2><p>' + processed + '/' + route.boxCount
-      + ' boxes processed · Depart from ' + esc(DEPOT) + '</p>'
+      + ' boxes processed</p>'
       + '<button type="button" id="toggle-gps">' + (watchId === undefined ? 'Start live GPS' : 'Stop live GPS') + '</button>'
       + '<p class="muted gps-text" id="gps-text">' + esc(gpsState || 'Keep this page open on your phone during the run.') + '</p></section>'
       + route.stops.map((stop, index) => {

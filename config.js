@@ -11,11 +11,11 @@ export const firebaseConfig = {
 };
 
 // Use approved HTTPS endpoints that allow requests from your GitHub Pages origin.
-// Leave the two URLs empty to use the sample run, or use verified coordinates for estimates.
+// Leave the routing URLs empty to use estimates with coordinates from Excel.
 export const routingConfig = {
   geocoderUrl: '',
   routerUrl: '',
-  depotCoordinates: null, // Optionally set to {lat: number, lon: number} after verifying the depot pin.
+  depotCoordinates: {lat: -35.328240, lon: 149.174129}, // Unit 1/12 Lyell St. Source: ACT Government address dataset.
   mapTiles: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
   mapAttribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 };
