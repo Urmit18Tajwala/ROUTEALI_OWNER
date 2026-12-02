@@ -155,14 +155,23 @@ async function setup() {
 
 function staffDesk(role) {
   const owner = role === 'owner';
-  title.textContent = owner ? 'Owner dashboard' : 'Route management';
-  app.innerHTML = '<div class="grid"><aside class="stack" id="staff-tools"></aside>'
-    + '<section class="stack"><section class="card"><h2>Delivery runs</h2>'
-    + '<label for="run-select">Select a run</label><select id="run-select"><option value="">Waiting for runs…</option></select>'
-    + '<p id="run-summary" class="muted"></p></section><section class="card">'
-    + '<h2>Live driver locations</h2><div id="driver-map" aria-label="Map of Canberra driver locations" hidden></div>'
+  const pages = owner ? {
+    routing: 'Routing', allocation: 'Run allocation', live: 'Live tracking', pod: 'Proof of delivery'
+  } : {allocation: 'Run allocation', live: 'Live tracking'};
+  const defaultPage = owner ? 'routing' : 'allocation';
+  app.innerHTML = '<nav class="staff-navigation" aria-label="Dispatch pages">' + Object.entries(pages).map(([key, label]) =>
+    '<a href="#' + key + '" data-staff-page="' + key + '">' + label + '</a>').join('') + '</nav>'
+    + '<div class="stack staff-workspace">'
+    + (owner ? '<div id="routing-tools" hidden>' + routingTools() + '</div>' : '')
+    + '<section class="card"><label for="run-select">Delivery run</label>'
+    + '<select id="run-select"><option value="">Waiting for runs…</option></select>'
+    + '<p id="run-summary" class="muted"></p></section>'
+    + '<section class="card" id="live-panel" hidden><h2>Live driver locations</h2>'
+    + '<p id="live-progress" class="muted" aria-live="polite"></p>'
+    + '<div id="driver-map" aria-label="Map of Canberra driver locations" hidden></div>'
     + '<div id="location-list" class="stack"><p class="muted">Select a run to see driver locations.</p></div>'
-    + '</section><div id="route-list" class="stack"></div></section></div>'
+    + '</section><div id="route-list" class="stack"></div>'
+    + (owner ? '<div id="allocation-access" hidden>' + staffTools() + '</div>' : '') + '</div>'
     + (owner ? '<dialog id="owner-proof-dialog" class="proof-dialog" aria-labelledby="owner-proof-title">'
       + '<div class="row proof-dialog-header"><h2 id="owner-proof-title">Proof photos</h2>'
       + '<form method="dialog"><button class="secondary">Close</button></form></div>'
@@ -170,6 +179,12 @@ function staffDesk(role) {
   const runSelect = document.querySelector('#run-select');
   const routeList = document.querySelector('#route-list');
   const mapElement = document.querySelector('#driver-map');
+  const livePanel = document.querySelector('#live-panel');
+  const routingToolsPanel = document.querySelector('#routing-tools');
+  const accessPanel = document.querySelector('#allocation-access');
+  const pageLinks = [...app.querySelectorAll('[data-staff-page]')];
+  const runKey = 'fyshwick-staff-run-' + currentUser.uid;
+  let page;
   let activeRun = '', runs = [], routes = [], positions = {}, members = [];
   let active = true;
   let stopRun = [], stopEvents = [], events = {}, starts = {};
@@ -177,8 +192,28 @@ function staffDesk(role) {
   const opened = new Set();
   let map, pins;
   const refreshHandle = setInterval(renderLocations, 15000);
-  document.querySelector('#staff-tools').innerHTML = owner ? ownerTools() :
-    '<section class="card"><h2>Manage a run</h2><p>Assign drivers, release routes, and monitor live locations and delivery progress.</p></section>';
+  showPage();
+  window.addEventListener('hashchange', showPage);
+
+  function showPage() {
+    const requested = location.hash.slice(1);
+    const next = Object.hasOwn(pages, requested) ? requested : defaultPage;
+    if (page === next) return;
+    page = next;
+    title.textContent = pages[page];
+    for (const link of pageLinks) {
+      if (link.dataset.staffPage === page) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+    if (routingToolsPanel) routingToolsPanel.hidden = page !== 'routing';
+    if (accessPanel) accessPanel.hidden = page !== 'allocation';
+    livePanel.hidden = page !== 'live';
+    renderRoutes();
+    if (page === 'live') {
+      map?.invalidateSize();
+      renderLocations();
+    }
+  }
 
   const staffSubscriptions = [
     watch(owner ? collection('members') : filter('members', where('role', 'driver')), snap => {
@@ -191,7 +226,8 @@ function staffDesk(role) {
       runs = list(snap).sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
       runSelect.innerHTML = '<option value="">Select a run</option>' + runs.map(run =>
         '<option value="' + esc(run.id) + '">' + esc(run.name) + '</option>').join('');
-      const next = runs.find(run => run.id === desiredRun)?.id || runs.find(run => run.id === activeRun)?.id || runs[0]?.id || '';
+      const preferred = activeRun || sessionStorage.getItem(runKey);
+      const next = runs.find(run => run.id === desiredRun)?.id || runs.find(run => run.id === preferred)?.id || runs[0]?.id || '';
       if (next === desiredRun) desiredRun = '';
       runSelect.value = next;
       selectRun(next);
@@ -268,9 +304,12 @@ function staffDesk(role) {
   function selectRun(id) {
     const run = runs.find(run => run.id === id);
     localText('run-summary', run
-      ? run.boxCount + ' boxes · ' + run.stopCount + ' addresses · ' + travelModes[run.mode] : '');
+      ? run.boxCount + (run.boxCount === 1 ? ' box · ' : ' boxes · ')
+        + run.stopCount + (run.stopCount === 1 ? ' address · ' : ' addresses · ') + travelModes[run.mode] : '');
     if (activeRun === id) return;
     activeRun = id;
+    if (id) sessionStorage.setItem(runKey, id);
+    else sessionStorage.removeItem(runKey);
     stopRun.forEach(stop => stop());
     stopEvents.forEach(stop => stop());
     stopRun = [];
@@ -280,7 +319,11 @@ function staffDesk(role) {
     events = {};
     starts = {};
     opened.clear();
-    routeList.innerHTML = '';
+    routeList.replaceChildren();
+    map?.remove();
+    map = pins = undefined;
+    mapElement.hidden = true;
+    renderRoutes();
     renderLocations();
     if (!id) return;
     stopRun = [
@@ -313,6 +356,18 @@ function staffDesk(role) {
   }
 
   function renderProgress() {
+    if (page === 'live') {
+      const count = routes.reduce((total, route) => {
+        const delivered = Object.entries(events[route.id] || {}).filter(([id, event]) =>
+          route.eventKinds[id] === 'box' && event.status === 'delivered').length;
+        const failed = Object.entries(events[route.id] || {}).filter(([id, event]) =>
+          route.eventKinds[id] === 'box' && event.status === 'failed').length;
+        return {delivered: total.delivered + delivered, failed: total.failed + failed, boxes: total.boxes + route.boxCount};
+      }, {delivered: 0, failed: 0, boxes: 0});
+      localText('live-progress', count.boxes ? count.delivered + ' delivered · ' + count.failed
+        + ' failed · ' + (count.boxes - count.delivered - count.failed) + ' pending' : '');
+    }
+    if (page !== 'live' && page !== 'pod') return;
     for (const route of routes) {
       const boxesDone = Object.keys(events[route.id] || {}).filter(id => route.eventKinds[id] === 'box').length;
       localText('progress-' + route.id, boxesDone + '/' + route.boxCount + ' boxes processed');
@@ -322,7 +377,7 @@ function staffDesk(role) {
         start?.state === 'ready' || start?.state === 'ended' ? 'Driver started'
           : route.state === 'released' ? 'Awaiting driver start' : '');
       localText('delay-' + route.id, start?.state === 'delayed' ? 'Driver reason: ' + start.reason : '');
-      if (owner) renderProofIndex(route);
+      if (page === 'pod') renderProofIndex(route);
       routeList.querySelectorAll('[data-route-event="' + route.id + '"]').forEach(node => {
         const outcome = events[route.id]?.[node.dataset.eventId];
         node.textContent = outcome ? statuses[outcome.status] : 'Pending';
@@ -358,7 +413,9 @@ function staffDesk(role) {
       else opened.delete(node.dataset.route);
     }
     const driverOptions = members.filter(person => person.role === 'driver');
-    routeList.innerHTML = routes.map(route => routeCard(route, driverOptions)).join('');
+    routeList.innerHTML = routes.length ? routes.map(route => routeCard(route, driverOptions)).join('') :
+      '<section class="card"><p class="muted">' + (activeRun ? 'Waiting for routes in this run…'
+        : page === 'routing' ? 'Upload a workbook to see planned routes here.' : 'Select a delivery run to get started.') + '</p></section>';
     renderProgress();
   }
 
@@ -369,38 +426,52 @@ function staffDesk(role) {
         + '>' + esc(driver.name) + '</option>').join('');
     const driverName = drivers.find(driver => driver.id === route.driverUid)?.name
       || (route.driverUid ? 'Driver access removed' : 'Unassigned');
-    const buttons = route.state === 'complete' ? '<p>' + esc(driverName) + '</p>' :
+    const buttons = page !== 'allocation' || route.state === 'complete' ? '' :
       '<form data-assign="' + esc(route.id) + '"><label>Assigned driver <select name="driver">' + select
       + '</select></label><div class="row"><button type="submit" class="secondary">Save assignment</button>'
       + (route.driverUid && route.state === 'draft' ? '<button type="button" data-route-action="release">Release route</button>' : '')
       + (route.state === 'released' ? '<button type="button" class="secondary" data-route-action="close">Close route</button>' : '')
       + '</div></form>';
-    const customerDetails = owner
+    const customerDetails = page === 'pod'
       ? '<div class="row"><button type="button" class="secondary" data-route-action="contacts">View customer details</button></div>'
         + '<div data-contacts></div>'
         + '<details class="proof-index"><summary>Proof photos (<span id="proof-count-' + esc(route.id) + '">0</span>)</summary>'
         + '<div id="proof-index-' + esc(route.id) + '"></div></details>' : '';
-    const preview = route.stops.map(stop => {
+    const deliveryCount = route.stops.filter(stop => stop.kind === 'delivery').length;
+    const preview = page === 'allocation' ? '' : '<ol class="route-stops">' + route.stops.map(stop => {
       const label = stop.kind === 'reload' ? 'Warehouse reload' : stop.kind === 'return' ? 'Return to warehouse' : stop.address;
+      if (page === 'routing') {
+        const boxCount = stop.boxes?.length || 0;
+        return '<li><strong>' + esc(label) + '</strong>'
+          + (boxCount ? ' <span class="muted">· ' + boxCount + (boxCount === 1 ? ' box' : ' boxes') + '</span>' : '') + '</li>';
+      }
       const labels = (stop.boxes || [{id: stop.id}]).map(box => {
-        const proof = owner && box.order
+        const proof = page === 'pod' && box.order
           ? ' <button type="button" class="secondary" hidden data-proof="' + esc(box.id) + '">View proof photos</button>' : '';
         return '<div class="row">' + (box.order ? esc(box.order) + ' · Box ' + esc(box.box) : '')
-                    + ' <span class="badge" data-route-event="' + esc(route.id) + '" data-event-id="' + esc(box.id) + '">Pending</span>'
-          + proof + (owner && box.order ? '<small data-delivery-note></small>' : '') + '</div>';
+          + ' <span class="badge" data-route-event="' + esc(route.id) + '" data-event-id="' + esc(box.id) + '">Pending</span>'
+          + proof + (page === 'pod' && box.order ? '<small data-delivery-note></small>' : '') + '</div>';
       }).join('');
       return '<li><strong>' + esc(label) + '</strong>' + labels + '</li>';
-    }).join('');
+    }).join('') + '</ol>';
+    const overview = page === 'live' || page === 'pod'
+      ? '<span id="progress-' + esc(route.id) + '"></span>'
+      : route.boxCount + (route.boxCount === 1 ? ' box · ' : ' boxes · ')
+        + deliveryCount + (deliveryCount === 1 ? ' address' : ' addresses');
+    const readiness = page === 'live'
+      ? '<p class="muted" id="readiness-' + esc(route.id) + '"></p><p id="delay-' + esc(route.id) + '"></p>' : '';
+    const next = page === 'routing' ? '<p><a href="#allocation">Go to run allocation</a></p>' : '';
+    const allocationStops = page === 'allocation' ? '<p class="muted">'
+      + esc(route.stops[0]?.address || '') + '</p>' : '';
     return '<details class="card route-card" data-route="' + esc(route.id) + '"' + (opened.has(route.id) ? ' open' : '')
-      + '><summary>Route ' + route.number + ' · ' + esc(driverName) + ' · <span id="progress-' + esc(route.id) + '"></span> · '
+      + '><summary>Route ' + route.number + (page === 'routing' ? '' : ' · ' + esc(driverName)) + ' · ' + overview + ' · '
       + Math.ceil(route.seconds / 60) + ' min ' + status(routeStates[route.state], route.state) + '</summary>'
-      + '<p class="muted" id="readiness-' + esc(route.id) + '"></p><p id="delay-' + esc(route.id) + '"></p>'
-      + buttons + customerDetails + '<ol class="route-stops">' + preview + '</ol></details>';
+      + readiness + allocationStops + buttons + customerDetails + preview + next + '</details>';
   }
 
   routeList.addEventListener('submit', event => {
     const form = event.target.closest('form[data-assign]');
-    if (!form) return;
+    if (!form || page !== 'allocation') return;
     event.preventDefault();
     act(event.submitter, async () => {
       const route = routes.find(route => route.id === form.dataset.assign);
@@ -418,13 +489,13 @@ function staffDesk(role) {
     const route = routes.find(route => route.id === button.closest('[data-route]').dataset.route);
     if (!route) return;
     act(button, async () => {
-      if (button.dataset.proof) {
+      if (button.dataset.proof && page === 'pod') {
         const box = route.stops.flatMap(stop => stop.boxes || []).find(item => item.id === button.dataset.proof);
         if (box) return showProof(route.id, box);
         return;
       }
       const action = button.dataset.routeAction;
-      if (action === 'contacts') {
+      if (action === 'contacts' && page === 'pod') {
         const panel = button.closest('[data-route]').querySelector('[data-contacts]');
         if (panel.hasChildNodes()) {
           panel.replaceChildren();
@@ -443,6 +514,7 @@ function staffDesk(role) {
         button.textContent = 'Hide customer details';
         return;
       }
+      if (page !== 'allocation') return;
       if (action === 'close' && !confirm('Close this route? The driver will lose access and GPS updates will stop.')) return;
       await changeRoute(route, action);
       say(action === 'release' ? 'Route released to the driver.' : 'Route closed.');
@@ -450,6 +522,7 @@ function staffDesk(role) {
   });
 
   function renderLocations() {
+    if (page !== 'live') return;
     const now = Date.now();
     const updates = routes.filter(route => route.state === 'released').map(route => {
       const outcomes = events[route.id] || {};
@@ -498,12 +571,13 @@ function staffDesk(role) {
   return () => {
     active = false;
     clearInterval(refreshHandle);
+    window.removeEventListener('hashchange', showPage);
     [...staffSubscriptions, ...stopRun, ...stopEvents].forEach(stop => stop());
     map?.remove();
   };
 }
 
-function ownerTools() {
+function routingTools() {
   return '<form class="card" id="create-run"><h2>Plan a delivery run</h2>'
     + '<label>Run name <input name="run-name" maxlength="100" placeholder="Optional"></label>'
     + '<label>Excel workbook <input name="workbook" type="file" accept=".xlsx"></label>'
@@ -512,8 +586,11 @@ function ownerTools() {
     + '<label><input type="checkbox" name="reload">Allow Fyshwick reloads</label>'
     + '<label><input type="checkbox" name="return-depot">Finish at the warehouse</label>'
     + '<label><input type="checkbox" name="estimates">Allow estimated travel times</label>'
-    + '<div class="row"><button type="submit">Upload and plan</button></div></form>'
-    + '<section class="card"><h2>Staff access</h2><p class="muted">Create an email/password user in Firebase Authentication, then paste their UID.</p>'
+    + '<div class="row"><button type="submit">Upload and plan</button></div></form>';
+}
+
+function staffTools() {
+  return '<section class="card"><h2>Staff access</h2><p class="muted">Create an email/password user in Firebase Authentication, then paste their UID.</p>'
     + '<form id="member-form"><label>Firebase user UID <input name="uid" maxlength="128" required></label>'
     + '<label>Display name <input name="name" maxlength="100" required></label><label>Role <select name="role">'
     + '<option value="driver">Driver</option><option value="manager">Route manager</option><option value="owner">Owner</option>'

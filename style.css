@@ -116,3 +116,16 @@ body[data-portal="driver"] button { min-height: 44px; }
 .proof-dialog::backdrop { background: #132e27a3; }
 .proof-dialog-header { justify-content: space-between; margin-bottom: 12px; }
 .proof-dialog-header h2 { margin: 0; }
+
+.staff-navigation { display: flex; flex-wrap: wrap; gap: 6px; border: 1px solid var(--line);
+  background: #fff; border-radius: 12px; padding: 6px; margin-bottom: 16px; }
+.staff-navigation a { flex: 1 1 145px; text-align: center; padding: 9px 12px;
+  border-radius: 7px; text-decoration: none; font-weight: 650; }
+.staff-navigation a:hover { background: #edf4ef; }
+.staff-navigation a[aria-current="page"] { background: var(--green); color: white; }
+.staff-workspace > * { min-width: 0; }
+#run-summary { margin-top: 8px; }
+#allocation-access { margin-top: 4px; }
+@media (max-width: 520px) {
+  .staff-navigation a { flex-basis: calc(50% - 6px); }
+}
