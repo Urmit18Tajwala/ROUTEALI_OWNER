@@ -32,16 +32,26 @@ async function read(extra = {}) {
   return data;
 }
 
-async function showPhoto(id, button, row) {
+function appendProof(row, sources) {
+  const gallery = element('div', '', 'proof-gallery');
+  for (const [index, source] of sources.entries()) {
+    const photo = element('img', '', 'proof');
+    photo.alt = 'Proof of delivery photo ' + (index + 1);
+    photo.src = source;
+    gallery.append(photo);
+  }
+  row.append(gallery);
+}
+
+async function showPhotos(id, button, row) {
   button.disabled = true;
   try {
-    const {image} = await read({boxId: id});
-    if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(image)) throw new Error('Photo unavailable.');
-    opened.set(id, image);
-    const photo = element('img', '', 'proof');
-    photo.alt = 'Proof of delivery';
-    photo.src = image;
-    row.append(photo);
+    const {image, images} = await read({boxId: id});
+    const sources = (Array.isArray(images) ? images : [image])
+      .filter(source => typeof source === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(source));
+    if (!sources.length) throw new Error('Proof photos unavailable.');
+    opened.set(id, sources);
+    appendProof(row, sources);
     button.remove();
   } catch (error) {
     notice.textContent = error.message;
@@ -71,15 +81,12 @@ function render(data) {
     if (box.at) row.append(' ', element('small', clock.format(box.at)));
     if (box.status === 'delivered') {
       if (opened.has(box.id)) {
-        const proof = element('img', '', 'proof');
-        proof.alt = 'Proof of delivery';
-        proof.src = opened.get(box.id);
-        row.append(proof);
+        appendProof(row, opened.get(box.id));
       } else {
         const action = element('div', '', 'row');
-        const button = element('button', 'View delivery photo', 'secondary');
+        const button = element('button', 'View delivery photos', 'secondary');
         button.type = 'button';
-        button.onclick = () => showPhoto(box.id, button, row);
+        button.onclick = () => showPhotos(box.id, button, row);
         action.append(button);
         row.append(action);
       }

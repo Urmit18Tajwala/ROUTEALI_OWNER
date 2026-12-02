@@ -1,5 +1,5 @@
 import {firebaseConfig, routingConfig} from './config.js';
-import {parseRows, planRun} from './planner.mjs';
+import {DEPOT, parseRows, planRun, validPoint} from './planner.mjs';
 
 const app = document.querySelector('#app');
 const title = document.querySelector('#page-title');
@@ -10,6 +10,7 @@ const portal = document.body.dataset.portal;
 const portalLabel = roles[portal];
 const templateUrl = new URL('./template.xlsx', import.meta.url).href;
 const routeStates = {draft: 'Draft', released: 'Released', complete: 'Closed'};
+const MAX_PROOF_PHOTOS = 4;
 const statuses = {delivered: 'Delivered', failed: 'Failed', done: 'Complete'};
 const travelModes = {sample: 'Sample travel times', roads: 'Road travel times', estimate: 'Estimated travel times'};
 const clock = new Intl.DateTimeFormat('en-AU', {timeZone: 'Australia/Sydney', dateStyle: 'medium', timeStyle: 'short'});
@@ -17,8 +18,12 @@ const time = date => date ? clock.format(date) : '';
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 })[char]);
+const stopComplete = (stop, events) => stop.kind === 'delivery'
+  ? stop.boxes.every(box => Object.hasOwn(events, box.id)) : Object.hasOwn(events, stop.id);
 const status = (text, type = '') => '<span class="badge ' + esc(type) + '">' + esc(text) + '</span>';
 const directions = address => 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(address);
+const drivingDirections = address => 'https://www.google.com/maps/dir/?api=1&destination='
+  + encodeURIComponent(address) + '&travelmode=driving&dir_action=navigate';
 const localText = (id, value) => { const node = document.getElementById(id); if (node) node.textContent = value; };
 const list = snap => snap.docs.map(row => ({...row.data(), id: row.id}));
 
@@ -157,13 +162,17 @@ function staffDesk(role) {
     + '<p id="run-summary" class="muted"></p></section><section class="card">'
     + '<h2>Live driver locations</h2><div id="driver-map" aria-label="Map of Canberra driver locations" hidden></div>'
     + '<div id="location-list" class="stack"><p class="muted">Select a run to see driver locations.</p></div>'
-    + '</section><div id="route-list" class="stack"></div></section></div>';
+    + '</section><div id="route-list" class="stack"></div></section></div>'
+    + (owner ? '<dialog id="owner-proof-dialog" class="proof-dialog" aria-labelledby="owner-proof-title">'
+      + '<div class="row proof-dialog-header"><h2 id="owner-proof-title">Proof photos</h2>'
+      + '<form method="dialog"><button class="secondary">Close</button></form></div>'
+      + '<div id="owner-proof-content" aria-live="polite"></div></dialog>' : '');
   const runSelect = document.querySelector('#run-select');
   const routeList = document.querySelector('#route-list');
   const mapElement = document.querySelector('#driver-map');
   let activeRun = '', runs = [], routes = [], positions = {}, members = [];
   let active = true;
-  let stopRun = [], stopEvents = [], events = {};
+  let stopRun = [], stopEvents = [], events = {}, starts = {};
   let desiredRun = '';
   const opened = new Set();
   let map, pins;
@@ -269,6 +278,7 @@ function staffDesk(role) {
     routes = [];
     positions = {};
     events = {};
+    starts = {};
     opened.clear();
     routeList.innerHTML = '';
     renderLocations();
@@ -278,10 +288,18 @@ function staffDesk(role) {
         const next = list(snap).sort((a, b) => a.number - b.number);
         if (next.map(route => route.id).join() !== routes.map(route => route.id).join()) {
           stopEvents.forEach(stop => stop());
-          stopEvents = next.map(route => watch(collection('routes', route.id, 'events'), updates => {
-            events[route.id] = Object.fromEntries(updates.docs.map(entry => [entry.id, entry.data()]));
-            renderProgress();
-          }));
+          stopEvents = next.flatMap(route => [
+            watch(collection('routes', route.id, 'events'), updates => {
+              events[route.id] = Object.fromEntries(updates.docs.map(entry => [entry.id, entry.data()]));
+              renderProgress();
+              renderLocations();
+            }),
+            watch(collection('routes', route.id, 'starts'), updates => {
+              starts[route.id] = Object.fromEntries(updates.docs.map(entry => [entry.id, entry.data()]));
+              renderProgress();
+              renderLocations();
+            })
+          ]);
         }
         routes = next;
         renderRoutes();
@@ -298,18 +316,44 @@ function staffDesk(role) {
     for (const route of routes) {
       const boxesDone = Object.keys(events[route.id] || {}).filter(id => route.eventKinds[id] === 'box').length;
       localText('progress-' + route.id, boxesDone + '/' + route.boxCount + ' boxes processed');
+      const start = starts[route.id]?.[route.assignmentKey];
+      const ended = start?.state === 'ended' && route.stops.every(stop => stopComplete(stop, events[route.id] || {}));
+      localText('readiness-' + route.id, ended ? 'Driver ended route' : start?.state === 'delayed' ? 'Driver not ready' :
+        start?.state === 'ready' || start?.state === 'ended' ? 'Driver started'
+          : route.state === 'released' ? 'Awaiting driver start' : '');
+      localText('delay-' + route.id, start?.state === 'delayed' ? 'Driver reason: ' + start.reason : '');
+      if (owner) renderProofIndex(route);
       routeList.querySelectorAll('[data-route-event="' + route.id + '"]').forEach(node => {
         const outcome = events[route.id]?.[node.dataset.eventId];
         node.textContent = outcome ? statuses[outcome.status] : 'Pending';
         node.className = 'badge ' + (outcome?.status || '');
         const proof = node.parentElement.querySelector('[data-proof]');
         if (proof) proof.hidden = outcome?.status !== 'delivered';
+        const note = node.parentElement.querySelector('[data-delivery-note]');
+        if (note) note.textContent = outcome?.reason ? 'Delivery notes: ' + outcome.reason : '';
       });
     }
   }
 
+  function renderProofIndex(route) {
+    const panel = document.getElementById('proof-index-' + route.id);
+    if (!panel) return;
+    const outcomes = events[route.id] || {};
+    const boxes = route.stops.flatMap(stop => (stop.boxes || []).filter(box => outcomes[box.id]?.status === 'delivered')
+      .map(box => ({...box, address: stop.address})));
+    localText('proof-count-' + route.id, String(boxes.length));
+    const signature = boxes.map(box => box.id).join(',');
+    if (panel.dataset.signature === signature) return;
+    panel.dataset.signature = signature;
+    panel.innerHTML = boxes.length ? '<ul class="proof-index-list">' + boxes.map(box =>
+      '<li><div><strong>' + esc(box.order) + ' · Box ' + esc(box.box) + '</strong>'
+      + '<p class="muted">' + esc(box.address) + '</p></div>'
+      + '<button class="secondary" type="button" data-proof="' + esc(box.id) + '">View proof photos</button></li>').join('') + '</ul>'
+      : '<p class="muted">Photos appear here after a driver saves a delivered box.</p>';
+  }
+
   function renderRoutes() {
-    for (const node of routeList.querySelectorAll('details')) {
+    for (const node of routeList.querySelectorAll('details[data-route]')) {
       if (node.open) opened.add(node.dataset.route);
       else opened.delete(node.dataset.route);
     }
@@ -333,20 +377,24 @@ function staffDesk(role) {
       + '</div></form>';
     const customerDetails = owner
       ? '<div class="row"><button type="button" class="secondary" data-route-action="contacts">View customer details</button></div>'
-        + '<div data-contacts></div>' : '';
+        + '<div data-contacts></div>'
+        + '<details class="proof-index"><summary>Proof photos (<span id="proof-count-' + esc(route.id) + '">0</span>)</summary>'
+        + '<div id="proof-index-' + esc(route.id) + '"></div></details>' : '';
     const preview = route.stops.map(stop => {
       const label = stop.kind === 'reload' ? 'Warehouse reload' : stop.kind === 'return' ? 'Return to warehouse' : stop.address;
       const labels = (stop.boxes || [{id: stop.id}]).map(box => {
         const proof = owner && box.order
-          ? ' <button type="button" class="secondary" hidden data-proof="' + esc(box.id) + '">View photo</button>' : '';
+          ? ' <button type="button" class="secondary" hidden data-proof="' + esc(box.id) + '">View proof photos</button>' : '';
         return '<div class="row">' + (box.order ? esc(box.order) + ' · Box ' + esc(box.box) : '')
-          + ' <span class="badge" data-route-event="' + esc(route.id) + '" data-event-id="' + esc(box.id) + '">Pending</span>' + proof + '</div>';
+                    + ' <span class="badge" data-route-event="' + esc(route.id) + '" data-event-id="' + esc(box.id) + '">Pending</span>'
+          + proof + (owner && box.order ? '<small data-delivery-note></small>' : '') + '</div>';
       }).join('');
       return '<li><strong>' + esc(label) + '</strong>' + labels + '</li>';
     }).join('');
     return '<details class="card route-card" data-route="' + esc(route.id) + '"' + (opened.has(route.id) ? ' open' : '')
       + '><summary>Route ' + route.number + ' · ' + esc(driverName) + ' · <span id="progress-' + esc(route.id) + '"></span> · '
       + Math.ceil(route.seconds / 60) + ' min ' + status(routeStates[route.state], route.state) + '</summary>'
+      + '<p class="muted" id="readiness-' + esc(route.id) + '"></p><p id="delay-' + esc(route.id) + '"></p>'
       + buttons + customerDetails + '<ol class="route-stops">' + preview + '</ol></details>';
   }
 
@@ -370,7 +418,11 @@ function staffDesk(role) {
     const route = routes.find(route => route.id === button.closest('[data-route]').dataset.route);
     if (!route) return;
     act(button, async () => {
-      if (button.dataset.proof) return showProof(button, route.id, button.dataset.proof);
+      if (button.dataset.proof) {
+        const box = route.stops.flatMap(stop => stop.boxes || []).find(item => item.id === button.dataset.proof);
+        if (box) return showProof(route.id, box);
+        return;
+      }
       const action = button.dataset.routeAction;
       if (action === 'contacts') {
         const panel = button.closest('[data-route]').querySelector('[data-contacts]');
@@ -400,11 +452,13 @@ function staffDesk(role) {
   function renderLocations() {
     const now = Date.now();
     const updates = routes.filter(route => route.state === 'released').map(route => {
-      const point = positions[route.id];
+      const outcomes = events[route.id] || {};
+      const finished = route.stops.every(stop => stopComplete(stop, outcomes));
+      const point = finished ? null : positions[route.id];
       const last = point?.at?.toMillis();
       const fresh = point && last && now - last < 120000 && point.driverUid === route.driverUid
         && point.assignmentKey === route.assignmentKey;
-      return {route, point: fresh ? point : null};
+      return {route, point: fresh ? point : null, finished};
     });
     const fresh = updates.filter(entry => entry.point);
     if (!map && fresh.length && window.L && routingConfig.mapTiles) {
@@ -426,11 +480,14 @@ function staffDesk(role) {
       }
     }
     const list = document.querySelector('#location-list');
-    list.innerHTML = updates.length ? updates.map(({route, point}) => '<div>'
+    list.innerHTML = updates.length ? updates.map(({route, point, finished}) => '<div>'
       + '<strong>' + esc(driverLabel(route)) + '</strong> · '
       + (point ? '<a target="_blank" rel="noopener noreferrer" href="' + esc(directions(point.lat + ',' + point.lon))
         + '">Open GPS position</a> <small>' + esc(time(point.at.toDate())) + '</small>'
-        : '<span class="muted">Waiting for a recent GPS signal</span>') + '</div>').join('')
+        : finished ? '<span class="muted">Route complete · live location ended</span>'
+          : starts[route.id]?.[route.assignmentKey]?.state === 'delayed'
+          ? '<span class="muted">Driver not ready: ' + esc(starts[route.id][route.assignmentKey].reason) + '</span>'
+          : '<span class="muted">Waiting for a recent GPS signal</span>') + '</div>').join('')
       : '<p class="muted">Locations appear after a driver opens a released route and starts sharing.</p>';
   }
 
@@ -494,31 +551,68 @@ async function changeRoute(expected, action, next = '') {
   });
 }
 
-async function showProof(button, routeId, id) {
-  const existing = button.parentElement.querySelector('img.proof');
-  if (existing) { existing.remove(); button.textContent = 'View photo'; return; }
-  const proof = await dbApi.getDoc(ref('routes', routeId, 'proofs', id));
-  const source = proof.data()?.image;
-  if (typeof source !== 'string' || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(source)) {
-    throw new Error('The photo is unavailable.');
+async function showProof(routeId, box) {
+  const dialog = document.querySelector('#owner-proof-dialog');
+  const title = dialog.querySelector('#owner-proof-title');
+  const content = dialog.querySelector('#owner-proof-content');
+  title.textContent = box.order + ' · Box ' + box.box;
+  const loading = document.createElement('p');
+  loading.textContent = 'Loading proof photos…';
+  content.replaceChildren(loading);
+  if (!dialog.open) dialog.showModal();
+
+  try {
+    const proof = (await dbApi.getDoc(ref('routes', routeId, 'proofs', box.id))).data();
+    if (loading.parentElement !== content || !dialog.open) return;
+    const sources = (Array.isArray(proof?.images) ? proof.images : [proof?.image])
+      .filter(source => typeof source === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(source));
+    if (!sources.length) {
+      loading.textContent = 'No proof photos were saved for this box.';
+      return;
+    }
+    const gallery = document.createElement('div');
+    gallery.className = 'proof-gallery';
+    for (const [index, source] of sources.entries()) {
+      const image = document.createElement('img');
+      image.className = 'proof';
+      image.alt = 'Proof of delivery photo ' + (index + 1);
+      image.addEventListener('error', () => {
+        const error = document.createElement('p');
+        error.textContent = 'Photo ' + (index + 1) + ' could not be displayed.';
+        image.replaceWith(error);
+      }, {once: true});
+      image.src = source;
+      gallery.append(image);
+    }
+    content.replaceChildren(gallery);
+  } catch (error) {
+    if (loading.parentElement !== content || !dialog.open) return;
+    loading.textContent = error.code === 'permission-denied'
+      ? 'Firebase denied access to this proof. Check the owner account and the published Firestore rules.'
+      : 'The proof photos could not be loaded. Close this window and try again.';
   }
-  const image = document.createElement('img');
-  image.className = 'proof';
-  image.src = source;
-  image.alt = 'Proof of delivery';
-  button.parentElement.append(image);
-  button.textContent = 'Hide photo';
 }
 
 function driverDesk(uid) {
   title.textContent = 'My delivery routes';
-  app.innerHTML = '<section class="stack narrow"><div class="card"><h2>Released routes</h2>'
+  app.innerHTML = '<section class="stack narrow"><div class="card" id="released-routes"><h2>Released routes</h2>'
     + '<label>Route <select id="my-route"><option value="">Waiting for assignments…</option></select></label></div>'
     + '<div id="driver-details" class="stack"></div></section>';
   const select = document.querySelector('#my-route');
+  const releasedRoutes = document.querySelector('#released-routes');
   const details = document.querySelector('#driver-details');
+  const capturedPhotos = new Map();
+  const deliveryDrafts = new Map();
+  const abortReasons = new Map();
+  let deliveryReview = null;
+  let abortBoxId;
+  const trackingKey = 'fyshwick-active-route-' + uid;
+  let camera, stopMap;
+  let gpsTimer, gpsGeneration = 0, clearedCompletedRoute = false;
+  let overview = '', eventsLoaded = false;
   let routes = [], activeRoute, assignment, events = {}, manifest = {};
-  let watchId, stopEvents, loadVersion = 0;
+  let watchId, stopEvents, stopStart, loadVersion = 0;
+  let startResponse = null, startLoaded = false, prompt = '';
   let gpsState = '';
   let active = true;
 
@@ -526,7 +620,9 @@ function driverDesk(uid) {
     routes = list(snap).sort((a, b) => a.number - b.number);
     select.innerHTML = routes.length ? routes.map(route => '<option value="' + esc(route.id) + '">Route '
       + route.number + ' · ' + route.boxCount + ' boxes</option>').join('') : '<option value="">No released routes</option>';
-    const next = routes.find(route => route.id === activeRoute?.id) || routes[0];
+    const remembered = sessionStorage.getItem(trackingKey);
+    const next = routes.find(route => route.id === activeRoute?.id)
+      || routes.find(route => route.id === remembered) || routes[0];
     select.value = next?.id || '';
     openRoute(next);
   });
@@ -538,12 +634,28 @@ function driverDesk(uid) {
       return;
     }
     haltGps(true);
+    closeCamera();
+    closeStopMap();
     stopEvents?.();
+    stopStart?.();
+    startResponse = null;
+    startLoaded = false;
+    eventsLoaded = false;
+    clearedCompletedRoute = false;
+    overview = '';
+    prompt = '';
     activeRoute = route;
     assignment = route?.assignmentKey;
     const version = ++loadVersion;
+    capturedPhotos.clear();
+    deliveryDrafts.clear();
+    abortReasons.clear();
+    deliveryReview = null;
+    abortBoxId = undefined;
     events = {};
     manifest = {};
+    select.disabled = false;
+    releasedRoutes.hidden = false;
     if (!route) {
       details.innerHTML = '<p class="muted">Your routes appear here after dispatch releases them.</p>';
       return;
@@ -553,11 +665,27 @@ function driverDesk(uid) {
       const loaded = await dbApi.getDoc(ref('routes', route.id, 'private', 'manifest'));
       if (!active || loadVersion !== version) return;
       manifest = loaded.data()?.boxes || {};
-      stopEvents = watch(collection('routes', route.id, 'events'), snap => {
-        if (!active || loadVersion !== version) return;
-        events = Object.fromEntries(snap.docs.map(row => [row.id, row.data()]));
+      stopStart = watch(ref('routes', route.id, 'starts', route.assignmentKey), snap => {
+        if (!active || loadVersion !== version || snap.metadata.hasPendingWrites) return;
+        const wasReady = startResponse?.state === 'ready';
+        startResponse = snap.data() || null;
+        if (!wasReady && startResponse?.state === 'ready') overview = '';
+        startLoaded = true;
+        prompt = '';
         renderDriver();
       });
+      stopEvents = dbApi.onSnapshot(collection('routes', route.id, 'events'), {includeMetadataChanges: true}, snap => {
+        if (!active || loadVersion !== version || (!eventsLoaded && snap.metadata.fromCache)) return;
+        const confirmed = snap.docs.filter(row => !row.metadata.hasPendingWrites);
+        const updated = Object.fromEntries(confirmed.map(row => [row.id, row.data()]));
+        const ids = Object.keys(updated);
+        if (eventsLoaded && ids.length === Object.keys(events).length && ids.every(id => Object.hasOwn(events, id))) return;
+        const previousStop = eventsLoaded ? currentStopIndex() : null;
+        events = updated;
+        eventsLoaded = true;
+        if (previousStop !== null && previousStop !== currentStopIndex()) overview = '';
+        renderDriver();
+      }, report);
     } catch (error) {
       if (active && loadVersion === version) report(error);
     }
@@ -565,70 +693,500 @@ function driverDesk(uid) {
 
   function renderDriver() {
     if (!activeRoute) return;
+    closeCamera();
+    closeStopMap();
     const route = activeRoute;
     const processed = Object.keys(events).filter(id => route.eventKinds[id] === 'box').length;
-    details.innerHTML = '<section class="card"><h2>Route ' + route.number + '</h2><p>' + processed + '/' + route.boxCount
-      + ' boxes processed</p>'
-      + '<button type="button" id="toggle-gps">' + (watchId === undefined ? 'Start live GPS' : 'Stop live GPS') + '</button>'
-      + '<p class="muted gps-text" id="gps-text">' + esc(gpsState || 'Keep this page open on your phone during the run.') + '</p></section>'
+    const deliveries = route.stops.filter(stop => stop.kind === 'delivery').length;
+    const ended = startResponse?.state === 'ended';
+    const started = startResponse?.state === 'ready' || ended;
+    const complete = eventsLoaded && currentStopIndex() < 0;
+    select.disabled = ended || (started && !complete);
+    releasedRoutes.hidden = select.disabled;
+    if (started && eventsLoaded) {
+      if (!complete) sessionStorage.setItem(trackingKey, route.id);
+      else if (!clearedCompletedRoute) {
+        clearedCompletedRoute = true;
+        if (sessionStorage.getItem(trackingKey) === route.id) sessionStorage.removeItem(trackingKey);
+        haltGps(true);
+      }
+    }
+    if (ended && complete) {
+      details.innerHTML = '<section class="card"><h2 tabindex="-1" id="route-complete-title">Today’s route is complete</h2>'
+        + '<button type="button" data-route-logout>Log out</button></section>';
+      return;
+    }
+    const distance = Number.isInteger(route.warehouseMeters)
+      ? (route.warehouseMeters / 1000).toLocaleString('en-AU', {maximumFractionDigits: 1}) + ' km estimated'
+      : 'Available on newly planned routes';
+    details.innerHTML = '<section class="card route-controls"><details class="route-summary"' + (started ? '' : ' open') + '>'
+      + '<summary class="button secondary">Route details</summary>'
+      + '<h2>Route ' + route.number + '</h2>'
+      + '<dl class="route-overview"><div><dt>Stops</dt><dd>' + route.stops.length + '</dd>'
+      + (deliveries < route.stops.length ? '<small>' + deliveries + ' customer stops</small>' : '') + '</div>'
+      + '<div><dt>Boxes</dt><dd>' + route.boxCount + '</dd></div>'
+      + '<div><dt>Warehouse-to-warehouse distance</dt><dd>' + esc(distance) + '</dd></div></dl>'
+      + (started ? '<p>' + processed + '/' + route.boxCount + ' boxes processed</p>'
+        + '<p class="muted gps-text" id="gps-text" aria-live="polite">' + esc(complete ? 'Route complete. Live location sharing has ended.'
+          : gpsState || 'Keep this page open to share live location until the route is complete.') + '</p>'
+        : '')
+      + '<div class="row route-overview-actions"><button type="button" class="secondary" data-overview="list" aria-expanded="'
+      + (overview === 'list') + '" aria-controls="stop-overview">All stops</button>'
+      + '<button type="button" class="secondary" data-overview="map" aria-expanded="'
+      + (overview === 'map') + '" aria-controls="stop-overview">Route map</button></div></details>'
+      + (started ? '' : startPanel()) + '</section>'
+      + (overview ? renderStopOverview(route) : '<div id="stop-overview" hidden></div>' + (started ? renderCurrentStop() : ''));
+    if (overview === 'map') showStopMap(route);
+    if (started && eventsLoaded && !complete) startGps();
+  }
+
+  function stopIsComplete(stop) {
+    return stopComplete(stop, events);
+  }
+
+  function currentStopIndex() {
+    return activeRoute?.stops.findIndex(stop => !stopIsComplete(stop)) ?? -1;
+  }
+
+  function stopLabel(stop) {
+    return stop.kind === 'reload' ? 'Warehouse reload'
+      : stop.kind === 'return' ? 'Return to warehouse' : stop.address;
+  }
+
+  function renderCurrentStop() {
+    if (!eventsLoaded) return '<section class="card"><p>Checking delivery progress…</p></section>';
+    const index = currentStopIndex();
+    if (index < 0) return renderRouteFinish();
+    const stop = activeRoute.stops[index];
+    const box = nextDeliveryBox();
+    const pending = box && deliveryReview?.id === box.id ? renderDeliveryReview(box)
+      : box && abortBoxId === box.id ? renderAbortDelivery(box) : box ? driverBox(box) : '';
+    return '<section class="card"><p class="muted">Current stop ' + (index + 1) + ' of ' + activeRoute.stops.length + '</p>'
+      + '<h2>' + esc(stopLabel(stop)) + '</h2>'
+      + '<a target="_blank" rel="noopener noreferrer" href="' + esc(drivingDirections(stop.address)) + '">Start driving directions</a>'
+      + (stop.kind === 'delivery' ? pending : '<div class="stop">'
+        + '<button type="button" data-depot="' + esc(stop.id) + '">Mark depot stop complete</button></div>') + '</section>';
+  }
+
+  function renderRouteFinish() {
+    return '<section class="card"><h2>All stops complete</h2>'
+      + '<p><strong>Fyshwick warehouse</strong><br>' + esc(DEPOT) + '</p>'
+      + '<div class="row"><a class="button secondary" target="_blank" rel="noopener noreferrer" href="'
+      + esc(drivingDirections(DEPOT)) + '">Back to warehouse</a>'
+      + '<button type="button" data-end-route>End route</button>'
+      + '</div></section>';
+  }
+
+  function renderStopOverview(route) {
+    const back = '<button type="button" class="secondary" data-overview-back>'
+      + (startResponse?.state === 'ready' ? 'Back to current stop' : 'Back to route summary') + '</button>';
+    if (overview === 'map') return '<section class="card" id="stop-overview"><h2 tabindex="-1">Route map</h2>'
+      + '<div id="stop-map" class="stop-map" aria-label="Map of all stops on your route" hidden></div>'
+      + '<p id="stop-map-message" class="muted"></p>' + back + '</section>';
+    const current = eventsLoaded && startResponse?.state === 'ready' ? currentStopIndex() : -1;
+    return '<section class="card" id="stop-overview"><h2 tabindex="-1">All stops</h2><ol class="route-stops">'
       + route.stops.map((stop, index) => {
-        const label = stop.kind === 'reload' ? 'Warehouse reload' : stop.kind === 'return' ? 'Return to warehouse' : stop.address;
-        return '<section class="card"><h2>' + (index + 1) + '. ' + esc(label) + '</h2>'
-          + '<a target="_blank" rel="noopener noreferrer" href="' + esc(directions(stop.address)) + '">Open in Maps</a>'
-          + (stop.boxes ? stop.boxes.map(driverBox).join('') : '<div class="stop">'
-            + (events[stop.id] ? status('Complete') : '<button type="button" data-depot="' + esc(stop.id)
-              + '">Mark depot stop complete</button>') + '</div>') + '</section>';
-      }).join('');
-    document.querySelector('#toggle-gps').onclick = () => {
-      if (watchId === undefined) startGps();
-      else haltGps(true);
-      const button = document.querySelector('#toggle-gps');
-      if (button) button.textContent = watchId === undefined ? 'Start live GPS' : 'Stop live GPS';
-    };
+        const state = eventsLoaded && stopIsComplete(stop) ? 'Complete' : index === current ? 'Current stop' : 'Upcoming';
+        return '<li><strong>' + esc(stopLabel(stop)) + '</strong> ' + status(state) + '</li>';
+      }).join('') + '</ol>' + back + '</section>';
+  }
+
+  function closeStopMap() {
+    stopMap?.remove();
+    stopMap = undefined;
+  }
+
+  function showStopMap(route) {
+    const element = details.querySelector('#stop-map');
+    const message = details.querySelector('#stop-map-message');
+    const leaflet = window.L;
+    const pins = route.stops.flatMap((stop, index) => validPoint(stop.point)
+      ? [{coordinates: [stop.point.lat, stop.point.lon], number: index + 1, label: stopLabel(stop)}] : []);
+    const withoutPin = route.stops.length - pins.length;
+    if (!pins.length) {
+      message.textContent = 'No map pins were saved for this route. Ask the owner to generate a new route.';
+      return;
+    }
+    if (!leaflet || !routingConfig.mapTiles) {
+      message.textContent = 'The map is unavailable. Use All stops to see the route list.';
+      return;
+    }
+    element.hidden = false;
+    const current = startResponse?.state === 'ready' && eventsLoaded ? currentStopIndex() + 1 : 0;
+    const map = leaflet.map(element, {scrollWheelZoom: false});
+    stopMap = map;
+    leaflet.tileLayer(routingConfig.mapTiles, {attribution: routingConfig.mapAttribution, maxZoom: 19}).addTo(map);
+    for (const pin of pins) {
+      const icon = leaflet.divIcon({
+        className: 'route-pin' + (pin.number === current ? ' current-pin' : ''),
+        html: String(pin.number), iconSize: [36, 34], iconAnchor: [18, 34]
+      });
+      const popup = document.createElement('div');
+      popup.textContent = 'Stop ' + pin.number + ' · ' + pin.label;
+      pin.marker = leaflet.marker(pin.coordinates, {
+        icon, title: 'Stop ' + pin.number, zIndexOffset: pin.number === current ? 1000 : 0
+      }).bindPopup(popup).addTo(map);
+    }
+    const bounds = pins.map(pin => pin.coordinates);
+    if (bounds.length === 1) map.setView(bounds[0], 16);
+    else map.fitBounds(bounds, {padding: [48, 48], maxZoom: 16});
+    const priority = pins.findIndex(pin => pin.number === current);
+    if (priority > 0) pins.unshift(...pins.splice(priority, 1));
+    const layout = () => positionStopPins(map, leaflet, pins);
+    layout();
+    map.on('moveend resize', layout);
+    message.textContent = pins.length + ' of ' + route.stops.length + ' stops on the map.'
+      + (withoutPin ? ' See All stops for addresses without saved pins.' : '');
+  }
+
+  function positionStopPins(map, leaflet, pins) {
+    const bounds = map.getSize();
+    const placed = new Map();
+    const width = 40;
+    const height = 38;
+    const cell = point => [Math.floor(point.x / width), Math.floor(point.y / height)];
+    function hasSpace(point) {
+      if (point.x < 20 || point.x > bounds.x - 20 || point.y < 36 || point.y > bounds.y - 10) return false;
+      const [column, row] = cell(point);
+      for (let x = column - 1; x <= column + 1; x++) {
+        for (let y = row - 1; y <= row + 1; y++) {
+          if (placed.get(x + ',' + y)?.some(other =>
+            Math.abs(point.x - other.x) < width && Math.abs(point.y - other.y) < height)) return false;
+        }
+      }
+      return true;
+    }
+
+    function positionFor(anchor) {
+      if (hasSpace(anchor)) return anchor;
+      for (let ring = 1; ring <= 5; ring++) {
+        for (let y = -ring; y <= ring; y++) {
+          for (let x = -ring; x <= ring; x++) {
+            if (Math.max(Math.abs(x), Math.abs(y)) !== ring) continue;
+            const candidate = leaflet.point(anchor.x + x * width, anchor.y + y * height);
+            if (hasSpace(candidate)) return candidate;
+          }
+        }
+      }
+      return anchor;
+    }
+
+    for (const pin of pins) {
+      const anchor = map.latLngToContainerPoint(pin.coordinates);
+      const inside = anchor.x >= 0 && anchor.x <= bounds.x && anchor.y >= 0 && anchor.y <= bounds.y;
+      const display = inside ? positionFor(anchor) : anchor;
+      if (inside) {
+        const key = cell(display).join(',');
+        if (!placed.has(key)) placed.set(key, []);
+        placed.get(key).push(display);
+      }
+      const moved = display.x !== anchor.x || display.y !== anchor.y;
+      const destination = moved ? map.containerPointToLatLng(display) : pin.coordinates;
+      pin.marker.setLatLng(destination);
+      if (moved && !pin.connector) {
+        pin.connector = leaflet.polyline([], {color: '#31634c', weight: 1.5, opacity: 0.85, interactive: false}).addTo(map);
+      }
+      pin.connector?.setLatLngs(moved ? [pin.coordinates, destination] : []);
+    }
+  }
+
+  function startPanel() {
+    if (!startLoaded) return '<p>Checking route status…</p>';
+    if (prompt === 'confirm') return '<div class="start-panel" role="group" aria-label="Confirm route start">'
+      + '<h3>Are you ready to start this route?</h3><p>Select Yes to share your live location with dispatch.</p>'
+      + '<div class="row"><button type="button" data-start-yes>Yes</button>'
+      + '<button type="button" class="secondary" data-start-no>No</button></div></div>';
+    if (prompt === 'reason') return '<form class="start-panel" data-delay-form>'
+      + '<label>Why are you unable to start? <input name="reason" maxlength="300" required></label>'
+      + '<div class="row"><button type="submit">Send reason to owner</button>'
+      + '<button type="button" class="secondary" data-start-cancel>Cancel</button></div></form>';
+    return (startResponse?.state === 'delayed' ? '<p>Reason sent to dispatch: ' + esc(startResponse.reason) + '</p>' : '')
+      + '<button type="button" data-start-route>Start route</button>';
+  }
+
+  const startRef = route => ref('routes', route.id, 'starts', route.assignmentKey);
+  const locationRef = route => ref('runs', route.runId, 'positions', route.id);
+  const locationData = (route, position) => ({
+    lat: position.coords.latitude, lon: position.coords.longitude,
+    at: serverTime(), driverUid: uid, assignmentKey: route.assignmentKey
+  });
+
+  async function confirmStart() {
+    if (!navigator.geolocation) throw new Error('Live location requires HTTPS and location permission.');
+    if (!eventsLoaded) throw new Error('Wait for the route progress to load.');
+    const route = activeRoute;
+    if (currentStopIndex() < 0) {
+      await dbApi.setDoc(startRef(route), {state: 'ready', reason: '', at: serverTime(), driverUid: uid});
+      return;
+    }
+    const version = loadVersion;
+    const position = await new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(resolve,
+      () => reject(new Error('Allow location access and try starting the route again.')),
+      {enableHighAccuracy: true, timeout: 15000, maximumAge: 0}));
+    if (!active || loadVersion !== version || prompt !== 'confirm') return;
+    const batch = dbApi.writeBatch(db);
+    batch.set(startRef(route), {state: 'ready', reason: '', at: serverTime(), driverUid: uid});
+    batch.set(locationRef(route), locationData(route, position));
+    await batch.commit();
+    if (!active || loadVersion !== version) return;
+    startResponse = {state: 'ready'};
+    prompt = '';
+    overview = '';
+    renderDriver();
+  }
+
+  function nextDeliveryBox() {
+    if (!eventsLoaded) return undefined;
+    return activeRoute?.stops[currentStopIndex()]?.boxes?.find(box => !Object.hasOwn(events, box.id));
+  }
+
+  function deliveryHeading(box) {
+    const contact = manifest[box.id] || {};
+    const phone = String(contact.phone || '').replace(/[^\d+]/g, '');
+    return '<h3>' + esc(contact.name || box.order) + ' · Box ' + esc(box.box) + '</h3>'
+      + '<p>' + esc(box.order) + (phone ? ' · <a href="tel:' + esc(phone) + '">Call customer</a>' : '') + '</p>';
   }
 
   function driverBox(box) {
     const contact = manifest[box.id] || {};
-    const result = events[box.id];
-    const phone = String(contact.phone || '').replace(/[^\d+]/g, '');
-    return '<div class="stop"><h3>' + esc(contact.name || box.order) + ' · Box ' + esc(box.box) + '</h3>'
-      + '<p>' + esc(box.order) + (phone ? ' · <a href="tel:' + esc(phone) + '">Call customer</a>' : '') + '</p>'
+    const notes = deliveryDrafts.get(box.id) || '';
+    return '<div class="stop">' + deliveryHeading(box)
       + (contact.instructions ? '<p>' + esc(contact.instructions) + '</p>' : '')
-      + (result ? status(statuses[result.status], result.status) + ' <small>'
-        + esc(time(result.at?.toDate()) + (result.reason ? ' · ' + result.reason : '')) + '</small>'
-        : '<form data-delivery="' + esc(box.id) + '"><label>Delivery photo <input type="file" name="photo" accept="image/*" capture="environment"></label>'
-          + '<label>Reason if delivery fails <input name="reason" maxlength="300"></label><div class="row">'
-          + '<button type="submit" value="delivered">Mark delivered</button>'
-          + '<button type="submit" class="secondary" value="failed">Record failure</button></div></form>') + '</div>';
+      + '<form data-delivery="' + esc(box.id) + '"><fieldset class="proof-picker"><legend>Delivery proof</legend>'
+      + '<button type="button" data-open-camera'
+      + ((capturedPhotos.get(box.id)?.length || 0) >= MAX_PROOF_PHOTOS ? ' disabled' : '') + '>Open camera</button>'
+      + '<div data-camera-preview hidden><video class="proof-camera" autoplay muted playsinline aria-label="Camera preview"></video>'
+      + '<div class="row"><button type="button" data-capture-photo disabled>Take photo</button>'
+      + '<button type="button" class="secondary" data-close-camera>Close camera</button></div></div>'
+      + '<p data-photo-count aria-live="polite">' + photoCount(capturedPhotos.get(box.id)?.length || 0) + '</p>'
+      + '<button type="button" class="secondary" data-clear-photos'
+      + (capturedPhotos.has(box.id) ? '' : ' hidden') + '>Clear photos</button></fieldset>'
+      + '<label>Delivery notes <input name="notes" maxlength="300" value="' + esc(notes) + '"></label><div class="row">'
+      + '<button type="submit">Complete delivery</button>'
+      + '<button type="button" class="secondary" data-abort-delivery>Abort delivery</button></div></form></div>';
   }
 
+  function renderAbortDelivery(box) {
+    return '<section class="stop" aria-labelledby="abort-title"><h3 id="abort-title">Abort delivery</h3>'
+      + deliveryHeading(box) + '<form data-abort-form="' + esc(box.id) + '">'
+      + '<label>Reason for aborting <input name="abortReason" maxlength="300" required value="'
+      + esc(abortReasons.get(box.id) || '') + '"></label><div class="row">'
+      + '<button type="submit">Review abort</button>'
+      + '<button type="button" class="secondary" data-cancel-abort>Back to delivery</button>'
+      + '</div></form></section>';
+  }
+
+  function renderDeliveryReview(box) {
+    const {outcome, notes, images} = deliveryReview;
+    return '<section class="stop" aria-labelledby="review-title"><h3 id="review-title" tabindex="-1">Review delivery</h3>'
+      + deliveryHeading(box)
+      + '<p><strong>Outcome</strong> ' + esc(outcome === 'failed' ? 'Could not deliver' : 'Delivered') + '</p>'
+      + '<p><strong>' + (outcome === 'failed' ? 'Abort reason' : 'Delivery notes')
+      + '</strong> ' + esc(notes || 'None') + '</p>'
+      + (images.length ? '<div class="proof-gallery">' + images.map((image, i) =>
+        '<img class="proof" alt="Proof photo ' + (i + 1) + '" src="' + esc(image) + '">').join('') + '</div>'
+        : '<p class="muted">No proof photos will be saved.</p>')
+      + '<div class="row delivery-review-actions"><button class="secondary" type="button" data-update-delivery>Update details</button>'
+      + '<button type="button" data-next-delivery>Next delivery</button></div></section>';
+  }
+
+  const textFrom = (form, field) => String(new FormData(form).get(field) || '');
+
+  function photoCount(count) {
+    return count + ' of ' + MAX_PROOF_PHOTOS + ' photos taken';
+  }
+
+  function updatePhotoCount(form, count) {
+    form.querySelector('[data-photo-count]').textContent = photoCount(count);
+    form.querySelector('[data-clear-photos]').hidden = !count;
+    form.querySelector('[data-open-camera]').disabled = count >= MAX_PROOF_PHOTOS;
+  }
+
+  function closeCamera() {
+    const open = camera;
+    if (!open) return;
+    camera = undefined;
+    open.stream?.getTracks().forEach(track => track.stop());
+    open.video.srcObject = null;
+    open.preview.hidden = true;
+    open.take.disabled = true;
+    const count = capturedPhotos.get(open.form.dataset.delivery)?.length || 0;
+    updatePhotoCount(open.form, count);
+  }
+
+  async function openCamera(form) {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Camera access requires an HTTPS page and a supported browser.');
+    }
+    closeCamera();
+    const preview = form.querySelector('[data-camera-preview]');
+    const current = {form, preview, video: preview.querySelector('video'),
+      take: preview.querySelector('[data-capture-photo]')};
+    camera = current;
+    preview.hidden = false;
+    form.querySelector('[data-open-camera]').disabled = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({audio: false,
+        video: {facingMode: {ideal: 'environment'}}});
+      if (camera !== current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      current.stream = stream;
+      current.video.srcObject = stream;
+      await current.video.play();
+      if (camera === current) current.take.disabled = false;
+    } catch (error) {
+      if (camera !== current) return;
+      closeCamera();
+      if (error.name === 'NotAllowedError') {
+        throw new Error('Allow camera access in your browser to take delivery photos.');
+      }
+      throw new Error('The camera could not start. Check that it is available and try again.');
+    }
+  }
+
+  window.addEventListener('pagehide', closeCamera);
+
   details.addEventListener('submit', event => {
-    const form = event.target.closest('form[data-delivery]');
-    if (!form || !activeRoute) return;
+    const delayForm = event.target.closest('form[data-delay-form]');
+    if (delayForm && activeRoute) {
+      event.preventDefault();
+      const route = activeRoute;
+      const reason = new FormData(delayForm).get('reason').trim();
+      act(event.submitter, async () => {
+        if (!reason) throw new Error('Enter a reason for the owner.');
+        await dbApi.setDoc(startRef(route), {state: 'delayed', reason, at: serverTime(), driverUid: uid});
+        say('Your reason was sent to the owner.');
+      });
+      return;
+    }
+    const abortForm = event.target.closest('form[data-abort-form]');
+    const deliveryForm = event.target.closest('form[data-delivery]');
+    const form = abortForm || deliveryForm;
+    if (!form || !activeRoute || startResponse?.state !== 'ready') return;
     event.preventDefault();
-    const button = event.submitter;
-    const routeId = activeRoute.id;
-    const formData = new FormData(form);
-    act(button, async () => {
-      const outcome = button.value;
-      const reason = outcome === 'failed' ? formData.get('reason').trim() : '';
-      if (outcome === 'failed' && !reason) throw new Error('Enter a failure reason.');
-      const image = outcome === 'delivered' ? await photoData(formData.get('photo')) : '';
-      if (activeRoute?.id !== routeId) throw new Error('The active route changed. Open the correct route and try again.');
-      await saveEvent(routeId, form.dataset.delivery, outcome, reason, image);
-      say('Box status saved.');
+    const id = abortForm ? form.dataset.abortForm : form.dataset.delivery;
+    if (nextDeliveryBox()?.id !== id) return;
+    act(event.submitter, async () => {
+      const outcome = abortForm ? 'failed' : 'delivered';
+      const input = textFrom(form, abortForm ? 'abortReason' : 'notes');
+      (abortForm ? abortReasons : deliveryDrafts).set(id, input);
+      const notes = input.trim();
+      const images = abortForm ? [] : capturedPhotos.get(id) || [];
+      if (abortForm && !notes) throw new Error('Enter a reason for aborting this delivery.');
+      if (!abortForm && !images.length) throw new Error('Take at least one proof photo.');
+      deliveryReview = {id, outcome, notes, images};
+      renderDriver();
+      details.querySelector('#review-title')?.focus();
     });
   });
+
+  details.addEventListener('input', event => {
+    const form = event.target.closest('form[data-delivery]');
+    if (form) deliveryDrafts.set(form.dataset.delivery, textFrom(form, 'notes'));
+    const abortForm = event.target.closest('form[data-abort-form]');
+    if (abortForm) abortReasons.set(abortForm.dataset.abortForm, textFrom(abortForm, 'abortReason'));
+  });
   details.addEventListener('click', event => {
-    const button = event.target.closest('[data-depot]');
+    const button = event.target.closest('button');
     if (!button || !activeRoute) return;
-    act(button, () => saveEvent(activeRoute.id, button.dataset.depot, 'done', '', ''));
+    const form = button.closest('[data-delivery]');
+    if (button.hasAttribute('data-route-logout')) {
+      act(button, () => authApi.signOut(auth));
+    } else if (button.hasAttribute('data-end-route')) {
+      act(button, async () => {
+        if (startResponse?.state !== 'ready' || !eventsLoaded || currentStopIndex() >= 0) return;
+        const version = loadVersion;
+        try {
+          await dbApi.updateDoc(startRef(activeRoute), {state: 'ended', endedAt: serverTime()});
+        } catch (error) {
+          if (error.code === 'permission-denied') {
+            throw new Error('End route could not be saved. Ask the owner to check the published End route rules and try again.');
+          }
+          throw error;
+        }
+        if (!active || version !== loadVersion) return;
+        startResponse = {...startResponse, state: 'ended'};
+        overview = '';
+        renderDriver();
+        details.querySelector('#route-complete-title')?.focus();
+      });
+    } else if (button.hasAttribute('data-abort-delivery')) {
+      const box = nextDeliveryBox();
+      if (!box) return;
+      abortBoxId = box.id;
+      renderDriver();
+      details.querySelector('[name="abortReason"]')?.focus();
+    } else if (button.hasAttribute('data-cancel-abort')) {
+      abortBoxId = undefined;
+      renderDriver();
+      details.querySelector('[data-abort-delivery]')?.focus();
+    } else if (button.hasAttribute('data-update-delivery')) {
+      abortBoxId = deliveryReview?.outcome === 'failed' ? deliveryReview.id : undefined;
+      deliveryReview = null;
+      renderDriver();
+      details.querySelector(abortBoxId ? '[name="abortReason"]' : '[name="notes"]')?.focus();
+    } else if (button.hasAttribute('data-next-delivery')) {
+      act(button, async () => {
+        const review = deliveryReview;
+        if (!review || nextDeliveryBox()?.id !== review.id || startResponse?.state !== 'ready') return;
+        const version = loadVersion;
+        await saveEvent(activeRoute.id, review.id, review.outcome, review.notes, review.images);
+        if (!active || version !== loadVersion) return;
+        deliveryDrafts.delete(review.id);
+        abortReasons.delete(review.id);
+        if (abortBoxId === review.id) abortBoxId = undefined;
+        capturedPhotos.delete(review.id);
+        if (deliveryReview === review) deliveryReview = null;
+        say('Delivery details saved.');
+      });
+    } else if (button.hasAttribute('data-overview') || button.hasAttribute('data-overview-back')) {
+      const next = button.dataset.overview || overview;
+      overview = overview === next ? '' : next;
+      renderDriver();
+      details.querySelector(overview ? '#stop-overview h2' : '[data-overview="' + next + '"]')?.focus();
+    } else if (button.hasAttribute('data-start-route') || button.hasAttribute('data-start-no') || button.hasAttribute('data-start-cancel')) {
+      prompt = button.hasAttribute('data-start-route') ? 'confirm' : button.hasAttribute('data-start-no') ? 'reason' : '';
+      renderDriver();
+      details.querySelector(prompt === 'confirm' ? '[data-start-yes]' : prompt === 'reason' ? '[data-delay-form] input' : '[data-start-route]')?.focus();
+    } else if (button.hasAttribute('data-start-yes')) {
+      act(button, confirmStart);
+    } else if (button.hasAttribute('data-open-camera')) {
+      say();
+      openCamera(form).catch(report);
+    } else if (button.hasAttribute('data-capture-photo') && camera?.form === form) {
+      try {
+        const id = form.dataset.delivery;
+        const photos = capturedPhotos.get(id) || [];
+        if (photos.length >= MAX_PROOF_PHOTOS) return;
+        const selection = photos.concat(takeProofPhoto(camera.video));
+        capturedPhotos.set(id, selection);
+        updatePhotoCount(form, selection.length);
+        if (selection.length === MAX_PROOF_PHOTOS) closeCamera();
+        else form.querySelector('[data-open-camera]').disabled = true;
+        say();
+      } catch (error) { report(error); }
+    } else if (button.hasAttribute('data-close-camera')) {
+      closeCamera();
+    } else if (button.hasAttribute('data-clear-photos')) {
+      capturedPhotos.delete(form.dataset.delivery);
+      updatePhotoCount(form, 0);
+      if (camera?.form === form) form.querySelector('[data-open-camera]').disabled = true;
+      say();
+    } else if (button.hasAttribute('data-depot') && startResponse?.state === 'ready'
+        && activeRoute.stops[currentStopIndex()]?.id === button.dataset.depot) {
+      act(button, async () => {
+        await saveEvent(activeRoute.id, button.dataset.depot, 'done', '');
+        say('Warehouse stop complete.');
+      });
+    }
   });
 
-  async function saveEvent(routeId, id, outcome, reason, image) {
+  async function saveEvent(routeId, id, outcome, reason, images = []) {
     const batch = dbApi.writeBatch(db);
     batch.set(ref('routes', routeId, 'events', id), {status: outcome, reason, at: serverTime(), driverUid: uid});
-    if (image) batch.set(ref('routes', routeId, 'proofs', id), {image});
+    if (images.length) batch.set(ref('routes', routeId, 'proofs', id), {images});
     await batch.commit();
   }
 
@@ -638,58 +1196,82 @@ function driverDesk(uid) {
   }
 
   function startGps() {
+    if (watchId !== undefined || startResponse?.state !== 'ready' || !eventsLoaded || currentStopIndex() < 0) return;
     if (!navigator.geolocation || !activeRoute) return setGpsText('Location sharing requires HTTPS and GPS permission.');
     const route = activeRoute;
-    const reference = ref('runs', route.runId, 'positions', route.id);
+    const reference = locationRef(route);
+    const generation = ++gpsGeneration;
+    const options = {enableHighAccuracy: true, maximumAge: 8000, timeout: 15000};
     let latest = 0;
     let writing = false;
-    watchId = navigator.geolocation.watchPosition(async position => {
-      if (watchId === undefined || route.id !== activeRoute?.id || writing || Date.now() - latest < 20000) return;
+    const reportPosition = async position => {
+      if (generation !== gpsGeneration || writing || Date.now() - latest < 20000) return;
       latest = Date.now();
       writing = true;
       try {
-        await dbApi.setDoc(reference, {lat: position.coords.latitude, lon: position.coords.longitude,
-          at: serverTime(), driverUid: uid, assignmentKey: route.assignmentKey});
-        if (watchId !== undefined && route.id === activeRoute?.id) setGpsText('Last GPS update ' + time(new Date()));
+        await dbApi.setDoc(reference, locationData(route, position));
+        if (generation === gpsGeneration) setGpsText('Live location shared · ' + time(new Date()));
       } catch (error) {
-        if (watchId !== undefined && route.id === activeRoute?.id) setGpsText(errorMessage(error));
+        if (generation === gpsGeneration) setGpsText(errorMessage(error));
       } finally { writing = false; }
-    }, error => setGpsText(error.message), {enableHighAccuracy: true, maximumAge: 8000, timeout: 15000});
+    };
+    const reportFailure = error => {
+      if (generation === gpsGeneration) setGpsText(error.message);
+    };
+    watchId = navigator.geolocation.watchPosition(reportPosition, reportFailure, options);
+    gpsTimer = window.setInterval(() => {
+      if (Date.now() - latest >= 30000 && !writing) {
+        navigator.geolocation.getCurrentPosition(reportPosition, reportFailure, options);
+      }
+    }, 30000);
     setGpsText('Waiting for a GPS reading…');
   }
 
   function haltGps(clearRemote) {
-    const sharing = watchId !== undefined;
-    if (sharing) navigator.geolocation.clearWatch(watchId);
+    ++gpsGeneration;
+    window.clearInterval(gpsTimer);
+    gpsTimer = undefined;
+    if (watchId !== undefined) navigator.geolocation.clearWatch(watchId);
     watchId = undefined;
-    if (sharing && clearRemote && activeRoute) {
-      dbApi.deleteDoc(ref('runs', activeRoute.runId, 'positions', activeRoute.id)).catch(() => {});
+    if (clearRemote && activeRoute) {
+      dbApi.deleteDoc(locationRef(activeRoute)).catch(() => {});
     }
-    setGpsText(sharing ? 'Location sharing stopped.' : '');
+    setGpsText('');
   }
 
-  return () => { active = false; haltGps(false); stopEvents?.(); stopRoutes(); };
+  function pauseLocation() { haltGps(false); }
+  function resumeLocation() {
+    if (active && activeRoute && startResponse?.state === 'ready') renderDriver();
+  }
+  window.addEventListener('pagehide', pauseLocation);
+  window.addEventListener('pageshow', resumeLocation);
+
+  return () => {
+    active = false;
+    haltGps(false);
+    closeCamera();
+    closeStopMap();
+    window.removeEventListener('pagehide', closeCamera);
+    window.removeEventListener('pagehide', pauseLocation);
+    window.removeEventListener('pageshow', resumeLocation);
+    stopEvents?.();
+    stopStart?.();
+    stopRoutes();
+  };
 }
 
-async function photoData(file) {
-  if (!file?.size) throw new Error('Take or upload a delivery photo first.');
-  if (!file.type.startsWith('image/') || file.size > 15000000) throw new Error('Choose an image under 15 MB.');
-  const url = URL.createObjectURL(file);
-  try {
-    const image = new Image();
-    image.src = url;
-    await image.decode();
-    for (const size of [1000, 750, 500, 350]) {
-      const ratio = Math.min(1, size / Math.max(image.width, image.height));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(image.width * ratio));
-      canvas.height = Math.max(1, Math.round(image.height * ratio));
-      canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
-      const photo = canvas.toDataURL('image/jpeg', .7);
-      if (photo.length <= 175000) return photo;
-    }
-    throw new Error('That photo could not be compressed. Try a smaller image.');
-  } finally { URL.revokeObjectURL(url); }
+function takeProofPhoto(video) {
+  if (!video.videoWidth || !video.videoHeight) throw new Error('Wait for the camera preview before taking a photo.');
+  const canvas = document.createElement('canvas');
+  for (const size of [1000, 750, 500, 350]) {
+    const ratio = Math.min(1, size / Math.max(video.videoWidth, video.videoHeight));
+    canvas.width = Math.max(1, Math.round(video.videoWidth * ratio));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * ratio));
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    const photo = canvas.toDataURL('image/jpeg', .7);
+    if (photo.startsWith('data:image/jpeg;base64,') && photo.length <= 175000) return photo;
+  }
+  throw new Error('This photo is too large. Try taking it again.');
 }
 
 setup().catch(error => {
