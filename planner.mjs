@@ -1,5 +1,6 @@
 export const DEPOT = 'Unit 1/12 Lyell St, Fyshwick ACT 2609';
 export const CAPACITY = 70;
+export const DEFAULT_STOP_MINUTES = 3;
 const requiredColumns = ['name', 'order', 'box', 'address', 'phone', 'email', 'instructions'];
 const headers = {
   name: 'name', orderno: 'order', ordernumber: 'order',
@@ -143,6 +144,13 @@ async function roadTimes(points, router) {
 }
 
 const FYSHWICK_PIN = {lat: -35.328240, lon: 149.174129};
+const RELOAD_SECONDS = 600;
+const priorityScores = {
+  finish: ['longestSeconds', 'drivingSeconds', 'spreadSeconds'],
+  driving: ['drivingSeconds', 'longestSeconds', 'spreadSeconds'],
+  workload: ['spreadSeconds', 'longestSeconds', 'drivingSeconds'],
+  stops: ['stopSpread', 'longestSeconds', 'drivingSeconds']
+};
 const estimatedMetres = (a, b) => 1250 * Math.hypot((a.lat - b.lat) * 111, (a.lon - b.lon) * 90.5);
 const estimatedTimes = points => points.map(a => points.map(b => Math.round(estimatedMetres(a, b) / 35000 * 3600)));
 
@@ -188,21 +196,75 @@ export async function planRun(boxes, options) {
   if (!Number.isInteger(options.drivers) || options.drivers < 1 || options.drivers > 11) {
     throw new Error('Enter a driver count between 1 and 11.');
   }
+  if (options.priority !== undefined && !Object.hasOwn(priorityScores, options.priority)) {
+    throw new Error('Choose a planning priority.');
+  }
+  const capacity = options.capacity ?? CAPACITY;
+  const stopMinutes = options.stopMinutes ?? DEFAULT_STOP_MINUTES;
+  if (!Number.isSafeInteger(capacity) || capacity < 1) {
+    throw new Error('Enter a positive whole number of boxes per vehicle load.');
+  }
+  if (!Number.isSafeInteger(stopMinutes * Math.max(1, boxes.length) * 60)
+      || !Number.isInteger(stopMinutes) || stopMinutes < 0) {
+    throw new Error('Enter a whole number of minutes per stop.');
+  }
   const groups = groupBoxes(boxes);
-  return planStops(groups, options, Boolean(options.returnDepot));
+  return planStops(groups, {...options, capacity, stopSeconds: stopMinutes * 60}, Boolean(options.returnDepot));
+}
+
+function shuffledStops(stops, seed) {
+  const order = [...stops];
+  for (let index = order.length - 1; index > 0; index--) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const other = Math.floor(seed / 4294967296 * (index + 1));
+    [order[index], order[other]] = [order[other], order[index]];
+  }
+  return order;
 }
 
 async function planStops(groups, options, useWarehouse) {
   const {matrix, mode, points} = await timesFor(groups, options, useWarehouse);
   const stops = groups.flatMap((group, index) => {
     const loads = [];
-    for (let start = 0; start < group.boxes.length; start += CAPACITY) {
-      loads.push({position: index + 1, address: group.address, boxes: group.boxes.slice(start, start + CAPACITY)});
+    for (let start = 0; start < group.boxes.length; start += options.capacity) {
+      loads.push({position: index + 1, address: group.address, boxes: group.boxes.slice(start, start + options.capacity)});
     }
     return loads;
   });
+  const scoreOrder = priorityScores[options.priority];
+  const attempts = scoreOrder && stops.length > 1 ? 41 : 1;
+  let bestPlan;
+  let remaining = Infinity;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const order = attempt === 0 ? [...stops] : shuffledStops(stops, attempt);
+    const plan = assignStops(order, options, useWarehouse, matrix, points);
+    if (!plan.routes) {
+      remaining = Math.min(remaining, plan.remaining);
+      continue;
+    }
+    if (!bestPlan) {
+      bestPlan = plan;
+      continue;
+    }
+    // Compare workloads across the same number of drivers.
+    if ((options.priority === 'workload' || options.priority === 'stops')
+        && plan.routes.length !== bestPlan.routes.length) continue;
+    const metric = scoreOrder.find(key => plan.metrics[key] !== bestPlan.metrics[key]);
+    if (metric && plan.metrics[metric] < bestPlan.metrics[metric]) bestPlan = plan;
+  }
+  if (!bestPlan) {
+    // Resolve the warehouse only when a customer-only plan cannot fit the boxes.
+    if (options.reload && !useWarehouse) return planStops(groups, options, true);
+    throw new Error(`${remaining} boxes could not be assigned. Increase the driver count or enable reloads.`);
+  }
+  return {...bestPlan, mode, stopCount: groups.length,
+    boxCount: groups.reduce((count, group) => count + group.boxes.length, 0)};
+}
+
+function assignStops(stops, options, useWarehouse, matrix, points) {
   const drafts = Array.from({length: options.drivers}, (_, index) => ({
-    number: index + 1, current: 0, spare: CAPACITY, seconds: 0, metres: 0, stops: [], boxes: {}, emails: {}, eventKinds: {}
+    number: index + 1, current: 0, spare: options.capacity, deliveries: 0, seconds: 0, drivingSeconds: 0,
+    metres: 0, stops: [], boxes: {}, emails: {}, eventKinds: {}
   }));
   while (stops.length) {
     let best;
@@ -211,32 +273,34 @@ async function planStops(groups, options, useWarehouse) {
         const reload = stop.boxes.length > route.spare;
         if (reload && (!options.reload || !useWarehouse)) continue;
         const firstDelivery = route.current === 0;
-        const travel = reload ? matrix[route.current][0] + 600 + matrix[0][stop.position]
+        const driving = reload ? matrix[route.current][0] + matrix[0][stop.position]
           : firstDelivery ? 0 : matrix[route.current][stop.position];
-        const finish = route.seconds + travel + 180 + (options.returnDepot ? matrix[stop.position][0] : 0);
-        if (!best || finish < best.finish || (finish === best.finish && travel < best.travel)) {
-          best = {route, index, reload, travel, finish};
+        const travel = driving + (reload ? RELOAD_SECONDS : 0);
+        const finish = route.seconds + travel + options.stopSeconds + (options.returnDepot ? matrix[stop.position][0] : 0);
+        const stopRank = options.priority === 'stops' ? route.deliveries : 0;
+        if (!best || stopRank < best.stopRank || (stopRank === best.stopRank
+            && (finish < best.finish || (finish === best.finish && travel < best.travel)))) {
+          best = {route, index, reload, travel, driving, finish, stopRank};
         }
       }
     }
     if (!best) {
-      // Resolve the warehouse only when the customer-only plan cannot fit the boxes.
-      if (options.reload && !useWarehouse) return planStops(groups, options, true);
-      const remaining = stops.reduce((count, stop) => count + stop.boxes.length, 0);
-      throw new Error(`${remaining} boxes could not be assigned. Increase the driver count or enable reloads.`);
+      return {remaining: stops.reduce((count, stop) => count + stop.boxes.length, 0)};
     }
-    const {route, index, reload, travel} = best;
+    const {route, index, reload, travel, driving} = best;
     const [stop] = stops.splice(index, 1);
     if (reload) {
       addDepot(route, 'reload', points[0]);
-      route.spare = CAPACITY;
+      route.spare = options.capacity;
     }
     route.spare -= stop.boxes.length;
     route.metres += reload
       ? estimatedMetres(points[route.current], points[0]) + estimatedMetres(points[0], points[stop.position])
       : estimatedMetres(points[route.current], points[stop.position]);
     route.current = stop.position;
-    route.seconds += travel + 180;
+    route.deliveries++;
+    route.seconds += travel + options.stopSeconds;
+    route.drivingSeconds += driving;
     for (const box of stop.boxes) {
       route.eventKinds[box.id] = 'box';
       route.boxes[box.id] = {name: box.name, phone: box.phone, instructions: box.instructions};
@@ -245,9 +309,11 @@ async function planStops(groups, options, useWarehouse) {
     route.stops.push({kind: 'delivery', address: stop.address, point: points[stop.position],
       boxes: stop.boxes.map(({id, order, box}) => ({id, order, box}))});
   }
-  const routes = drafts.filter(route => route.stops.length).map(route => {
+  const active = drafts.filter(route => route.stops.length);
+  const routes = active.map(route => {
     if (options.returnDepot) {
       route.seconds += matrix[route.current][0];
+      route.drivingSeconds += matrix[route.current][0];
       addDepot(route, 'return', points[0]);
     }
     return {
@@ -257,7 +323,13 @@ async function planStops(groups, options, useWarehouse) {
       eventKinds: route.eventKinds, boxCount: Object.keys(route.boxes).length
     };
   });
-  return {routes, mode, stopCount: groups.length, boxCount: groups.reduce((count, group) => count + group.boxes.length, 0)};
+  const durations = routes.map(route => route.seconds);
+  const deliveryCounts = active.map(route => route.deliveries);
+  const longestSeconds = Math.max(0, ...durations);
+  const mostStops = Math.max(0, ...deliveryCounts);
+  return {routes, metrics: {longestSeconds, spreadSeconds: longestSeconds - Math.min(longestSeconds, ...durations),
+    drivingSeconds: active.reduce((total, route) => total + route.drivingSeconds, 0),
+    stopSpread: mostStops - Math.min(mostStops, ...deliveryCounts)}};
 }
 
 function addDepot(route, kind, point) {

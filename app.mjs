@@ -1,5 +1,5 @@
 import {firebaseConfig, routingConfig} from './config.js';
-import {DEPOT, parseRows, planRun, validPoint} from './planner.mjs';
+import {CAPACITY, DEFAULT_STOP_MINUTES, DEPOT, parseRows, planRun, validPoint} from './planner.mjs?v=planning-priority-14';
 
 const app = document.querySelector('#app');
 const title = document.querySelector('#page-title');
@@ -13,6 +13,12 @@ const routeStates = {draft: 'Draft', released: 'Released', complete: 'Closed'};
 const MAX_PROOF_PHOTOS = 4;
 const statuses = {delivered: 'Delivered', failed: 'Failed', done: 'Complete'};
 const travelModes = {sample: 'Sample travel times', roads: 'Road travel times', estimate: 'Estimated travel times'};
+const planningPriorities = {
+  finish: {label: 'Finish all routes sooner', help: 'Prioritise the time when the last driver finishes.'},
+  driving: {label: 'Reduce total driving', help: 'Choose the plan with the least combined driving time.'},
+  workload: {label: 'Balance driver workloads', help: 'Aim for similar route durations, including time at stops.'},
+  stops: {label: 'Balance the number of stops', help: 'Aim for a similar number of customer stops per driver.'}
+};
 const clock = new Intl.DateTimeFormat('en-AU', {timeZone: 'Australia/Sydney', dateStyle: 'medium', timeStyle: 'short'});
 const time = date => date ? clock.format(date) : '';
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
@@ -237,6 +243,8 @@ function staffDesk(role) {
 
   if (owner) {
     const upload = document.querySelector('#create-run');
+    const prioritySelect = upload.elements.priority;
+    prioritySelect.onchange = () => localText('priority-help', planningPriorities[prioritySelect.value].help);
     const create = button => act(button, async () => {
       if (!upload.reportValidity()) return;
       const values = new FormData(upload);
@@ -248,8 +256,10 @@ function staffDesk(role) {
       const book = xlsx.read(await file.arrayBuffer(), {type: 'array', sheetRows: 503, sheets: 0});
       const rows = xlsx.utils.sheet_to_json(book.Sheets[book.SheetNames[0]], {header: 1, raw: false, defval: ''});
       const boxes = parseRows(rows);
+      const priority = String(values.get('priority'));
       const plan = await planRun(boxes, {
-        ...routingConfig, drivers: Number(values.get('drivers')),
+        ...routingConfig, drivers: Number(values.get('drivers')), priority,
+        capacity: Number(values.get('capacity')), stopMinutes: Number(values.get('stop-minutes')),
         reload: values.has('reload'),
         returnDepot: values.has('return-depot'), useEstimates: values.has('estimates')
       });
@@ -267,7 +277,15 @@ function staffDesk(role) {
       }
       desiredRun = runRef.id;
       await batch.commit();
-      if (active) say('Run created. Assign drivers before releasing routes.');
+      if (active) {
+        const {longestSeconds, drivingSeconds, spreadSeconds, stopSpread} = plan.metrics;
+        const balance = priority === 'stops' ? stopSpread + (stopSpread === 1 ? ' stop' : ' stops')
+          : Math.ceil(spreadSeconds / 60) + ' min';
+        say('Run created. ' + planningPriorities[priority].label + ' · '
+          + Math.ceil(longestSeconds / 60) + ' min longest route · '
+          + Math.ceil(drivingSeconds / 60) + ' min total driving · '
+          + balance + ' difference between routes. Assign drivers in Run allocation.');
+      }
     });
     upload.onsubmit = event => { event.preventDefault(); create(event.submitter); };
     const memberForm = document.querySelector('#member-form');
@@ -583,6 +601,14 @@ function routingTools() {
     + '<label>Excel workbook <input name="workbook" type="file" accept=".xlsx"></label>'
     + '<p><a href="' + esc(templateUrl) + '" download>Download Excel template</a></p>'
     + '<label>Available drivers <input name="drivers" type="number" min="1" max="11" value="10" required></label>'
+    + '<label>Vehicle capacity (boxes per load) <input name="capacity" type="number" min="1" step="1" value="'
+    + CAPACITY + '" required></label>'
+    + '<label>Minutes per stop <input name="stop-minutes" type="number" min="0" step="1" value="'
+    + DEFAULT_STOP_MINUTES + '" required></label>'
+    + '<label>Planning priority <select name="priority" aria-describedby="priority-help">'
+    + Object.entries(planningPriorities).map(([value, option]) =>
+      '<option value="' + value + '">' + esc(option.label) + '</option>').join('') + '</select></label>'
+    + '<p id="priority-help" class="muted">' + esc(planningPriorities.finish.help) + '</p>'
     + '<label><input type="checkbox" name="reload">Allow Fyshwick reloads</label>'
     + '<label><input type="checkbox" name="return-depot">Finish at the warehouse</label>'
     + '<label><input type="checkbox" name="estimates">Allow estimated travel times</label>'
