@@ -172,10 +172,12 @@ function staffDesk(role) {
   app.innerHTML = '<nav class="staff-navigation" aria-label="Dispatch pages">' + Object.entries(pages).map(([key, label]) =>
     '<a href="#' + key + '" data-staff-page="' + key + '">' + label + '</a>').join('') + '</nav>'
     + '<div class="stack staff-workspace">'
-    + (owner ? '<div id="routing-tools" hidden>' + routingTools() + '</div>' : '')
     + '<section class="card"><label for="run-select">Delivery run</label>'
     + '<select id="run-select"><option value="">Waiting for runs…</option></select>'
-    + '<p id="run-summary" class="muted"></p></section>'
+    + '<p id="run-summary" class="muted"></p>'
+    + (owner ? '<div id="edit-plan-tools" hidden><button type="button" class="secondary" id="edit-plan">Edit route plan</button>'
+      + '<p id="edit-plan-help" class="muted"></p></div>' : '') + '</section>'
+    + (owner ? '<div id="routing-tools" hidden>' + routingTools() + '</div>' : '')
     + '<section class="card" id="live-panel" hidden><h2>Live driver locations</h2>'
     + '<p id="live-progress" class="muted" aria-live="polite"></p>'
     + '<div id="driver-map" aria-label="Map of Canberra driver locations" hidden></div>'
@@ -191,6 +193,9 @@ function staffDesk(role) {
   const mapElement = document.querySelector('#driver-map');
   const livePanel = document.querySelector('#live-panel');
   const routingToolsPanel = document.querySelector('#routing-tools');
+  const planningForm = document.querySelector('#create-run');
+  const editTools = document.querySelector('#edit-plan-tools');
+  const editPlan = document.querySelector('#edit-plan');
   const accessPanel = document.querySelector('#allocation-access');
   const pageLinks = [...app.querySelectorAll('[data-staff-page]')];
   const runKey = 'fyshwick-staff-run-' + currentUser.uid;
@@ -199,6 +204,7 @@ function staffDesk(role) {
   let active = true;
   let stopRun = [], stopEvents = [], events = {}, starts = {};
   let desiredRun = '';
+  let editingRun;
   const opened = new Set();
   let map, pins;
   const refreshHandle = setInterval(renderLocations, 15000);
@@ -216,6 +222,7 @@ function staffDesk(role) {
       else link.removeAttribute('aria-current');
     }
     if (routingToolsPanel) routingToolsPanel.hidden = page !== 'routing';
+    updateEditPlan();
     if (accessPanel) accessPanel.hidden = page !== 'allocation';
     livePanel.hidden = page !== 'live';
     renderRoutes();
@@ -246,49 +253,74 @@ function staffDesk(role) {
   runSelect.onchange = () => selectRun(runSelect.value);
 
   if (owner) {
-    const upload = document.querySelector('#create-run');
-    const prioritySelect = upload.elements.priority;
-    prioritySelect.onchange = () => localText('priority-help', planningPriorities[prioritySelect.value].help);
+    const upload = planningForm;
+    const updatePriorityHelp = () => localText('priority-help', planningPriorities[upload.elements.priority.value].help);
+    upload.elements.priority.onchange = updatePriorityHelp;
+    editPlan.onclick = () => {
+      const run = runs.find(candidate => candidate.id === activeRun);
+      if (!run || !routes.length || routes.some(route => route.state !== 'draft')) return;
+      editingRun = run;
+      upload.reset();
+      const settings = run.planningSettings || {
+        drivers: routes.length, capacity: CAPACITY, stopMinutes: DEFAULT_STOP_MINUTES, priority: 'finish',
+        reload: routes.some(route => route.stops.some(stop => stop.kind === 'reload')),
+        returnDepot: routes.some(route => route.stops.some(stop => stop.kind === 'return')),
+        useEstimates: run.mode !== 'roads'
+      };
+      for (const [name, value] of Object.entries({drivers: settings.drivers, capacity: settings.capacity,
+        'stop-minutes': settings.stopMinutes, priority: settings.priority})) upload.elements[name].value = value;
+      upload.elements.reload.checked = settings.reload;
+      upload.elements['return-depot'].checked = settings.returnDepot;
+      upload.elements.estimates.checked = settings.useEstimates;
+      updatePriorityHelp();
+      updateEditPlan();
+      upload.elements.drivers.focus();
+    };
+    document.querySelector('#cancel-edit-plan').onclick = () => {
+      resetPlanEditor();
+      updateEditPlan();
+      editPlan.focus();
+    };
     const create = button => act(button, async () => {
       if (!upload.reportValidity()) return;
       const values = new FormData(upload);
-      say('Reading the workbook and planning routes…');
-      const file = values.get('workbook');
-      if (!file?.size || !file.name.toLowerCase().endsWith('.xlsx')) throw new Error('Choose an Excel .xlsx file.');
-      if (file.size > 5000000) throw new Error('Choose an Excel file under 5 MB.');
-      const xlsx = await import('https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs');
-      const book = xlsx.read(await file.arrayBuffer(), {type: 'array', sheetRows: 503, sheets: 0});
-      const rows = xlsx.utils.sheet_to_json(book.Sheets[book.SheetNames[0]], {header: 1, raw: false, defval: ''});
-      const boxes = parseRows(rows);
-      const priority = String(values.get('priority'));
-      const plan = await planRun(boxes, {
-        ...routingConfig, drivers: Number(values.get('drivers')), priority,
+      const settings = {
+        drivers: Number(values.get('drivers')), priority: String(values.get('priority')),
         capacity: Number(values.get('capacity')), stopMinutes: Number(values.get('stop-minutes')),
         reload: values.has('reload'),
         returnDepot: values.has('return-depot'), useEstimates: values.has('estimates')
-      });
+      };
+      const target = editingRun;
+      say(target ? 'Reading saved orders and replanning routes…' : 'Reading the workbook and planning routes…');
+      const saved = target ? await loadDraftOrders(target.id, target.planRevision || 0) : null;
+      const boxes = saved ? saved.boxes : await readWorkbook(values.get('workbook'));
+      const plan = await planRun(boxes, {...routingConfig, ...settings});
       if (!active) return;
-      const runRef = dbApi.doc(collection('runs'));
-      const name = String(values.get('run-name')).trim() || 'Delivery run' + ' · ' + time(new Date());
-      const batch = dbApi.writeBatch(db);
-      batch.set(runRef, {name, createdAt: serverTime(), mode: plan.mode,
-        boxCount: plan.boxCount, stopCount: plan.stopCount});
-      for (const {manifest, contacts, ...route} of plan.routes) {
-        const routeRef = dbApi.doc(collection('routes'));
-        batch.set(routeRef, {...route, runId: runRef.id, state: 'draft', driverUid: '', assignmentKey: ''});
-        batch.set(ref('routes', routeRef.id, 'private', 'manifest'), manifest);
-        batch.set(ref('routes', routeRef.id, 'private', 'contacts'), contacts);
+      if (saved) {
+        if (editingRun !== target) return;
+        await replaceDraftPlan(saved, plan, settings);
+        if (active && editingRun === target) {
+          resetPlanEditor();
+          updateEditPlan();
+        }
+      } else {
+        const runRef = dbApi.doc(collection('runs'));
+        const name = String(values.get('run-name')).trim() || 'Delivery run' + ' · ' + time(new Date());
+        const batch = dbApi.writeBatch(db);
+        batch.set(runRef, {name, createdAt: serverTime(), mode: plan.mode,
+          boxCount: plan.boxCount, stopCount: plan.stopCount, planningSettings: settings});
+        writeDraftRoutes(batch, runRef.id, plan.routes);
+        desiredRun = runRef.id;
+        await batch.commit();
       }
-      desiredRun = runRef.id;
-      await batch.commit();
       if (active) {
         const {longestSeconds, drivingSeconds, spreadSeconds, stopSpread} = plan.metrics;
-        const balance = priority === 'stops' ? 'Stop count gap ' + stopSpread
+        const balance = settings.priority === 'stops' ? 'Stop count gap ' + stopSpread
           : 'Route duration gap ' + duration(spreadSeconds);
-        say('Run created. ' + planningPriorities[priority].label + ' · '
+        say((saved ? 'Route plan updated. ' : 'Run created. ') + planningPriorities[settings.priority].label + ' · '
           + 'Longest route ' + duration(longestSeconds) + ' · '
           + 'Total driving ' + duration(drivingSeconds) + ' · '
-          + balance + '. Assign drivers in Run allocation.');
+          + balance + (saved ? '. Review driver assignments in Run allocation.' : '. Assign drivers in Run allocation.'));
       }
     });
     upload.onsubmit = event => { event.preventDefault(); create(event.submitter); };
@@ -323,6 +355,27 @@ function staffDesk(role) {
     };
   }
 
+  function resetPlanEditor() {
+    if (!editingRun) return;
+    editingRun = undefined;
+    planningForm.reset();
+    localText('priority-help', planningPriorities.finish.help);
+  }
+
+  function updateEditPlan() {
+    if (!owner) return;
+    const canEdit = routes.length > 0 && routes.every(route => route.state === 'draft');
+    editTools.hidden = page !== 'routing' || !activeRun;
+    editPlan.disabled = !canEdit || Boolean(editingRun);
+    localText('edit-plan-help', routes.length && !canEdit ? 'You can edit a plan before any route is released.' : '');
+    planningForm.querySelector('#new-run-fields').hidden = Boolean(editingRun);
+    planningForm.querySelector('#cancel-edit-plan').hidden = !editingRun;
+    localText('planning-title', editingRun ? 'Edit route plan' : 'Plan a delivery run');
+    localText('planning-edit-help', editingRun
+      ? 'Uses saved orders. Review driver assignments after saving. Assignments on removed routes are cleared.' : '');
+    localText('save-plan', editingRun ? 'Save updated plan' : 'Upload and plan');
+  }
+
   function selectRun(id) {
     const run = runs.find(run => run.id === id);
     localText('run-summary', run
@@ -330,6 +383,7 @@ function staffDesk(role) {
         + run.stopCount + (run.stopCount === 1 ? ' address · ' : ' addresses · ') + travelModes[run.mode] : '');
     if (activeRun === id) return;
     activeRun = id;
+    resetPlanEditor();
     if (id) sessionStorage.setItem(runKey, id);
     else sessionStorage.removeItem(runKey);
     stopRun.forEach(stop => stop());
@@ -346,6 +400,7 @@ function staffDesk(role) {
     map = pins = undefined;
     mapElement.hidden = true;
     renderRoutes();
+    updateEditPlan();
     renderLocations();
     if (!id) return;
     stopRun = [
@@ -367,6 +422,7 @@ function staffDesk(role) {
           ]);
         }
         routes = next;
+        updateEditPlan();
         renderRoutes();
         renderLocations();
       }),
@@ -600,10 +656,11 @@ function staffDesk(role) {
 }
 
 function routingTools() {
-  return '<form class="card" id="create-run"><h2>Plan a delivery run</h2>'
-    + '<label>Run name <input name="run-name" maxlength="100" placeholder="Optional"></label>'
+  return '<form class="card" id="create-run"><h2 id="planning-title">Plan a delivery run</h2>'
+    + '<p id="planning-edit-help" class="muted"></p>'
+    + '<div id="new-run-fields"><label>Run name <input name="run-name" maxlength="100" placeholder="Optional"></label>'
     + '<label>Excel workbook <input name="workbook" type="file" accept=".xlsx"></label>'
-    + '<p><a href="' + esc(templateUrl) + '" download>Download Excel template</a></p>'
+    + '<p><a href="' + esc(templateUrl) + '" download>Download Excel template</a></p></div>'
     + '<label>Available drivers <input name="drivers" type="number" min="1" max="11" value="10" required></label>'
     + '<label>Vehicle capacity (boxes per load) <input name="capacity" type="number" min="1" step="1" value="'
     + CAPACITY + '" required></label>'
@@ -616,7 +673,91 @@ function routingTools() {
     + '<label><input type="checkbox" name="reload">Allow Fyshwick reloads</label>'
     + '<label><input type="checkbox" name="return-depot">Finish at the warehouse</label>'
     + '<label><input type="checkbox" name="estimates">Allow estimated travel times</label>'
-    + '<div class="row"><button type="submit">Upload and plan</button></div></form>';
+    + '<div class="row"><button type="submit" id="save-plan">Upload and plan</button>'
+    + '<button type="button" class="secondary" id="cancel-edit-plan" hidden>Cancel</button></div></form>';
+}
+
+async function readWorkbook(file) {
+  if (!file?.size || !file.name.toLowerCase().endsWith('.xlsx')) throw new Error('Choose an Excel .xlsx file.');
+  if (file.size > 5000000) throw new Error('Choose an Excel file under 5 MB.');
+  const xlsx = await import('https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs');
+  const book = xlsx.read(await file.arrayBuffer(), {type: 'array', sheetRows: 503, sheets: 0});
+  const rows = xlsx.utils.sheet_to_json(book.Sheets[book.SheetNames[0]], {header: 1, raw: false, defval: ''});
+  return parseRows(rows);
+}
+
+async function loadDraftOrders(id, revision) {
+  const runRef = ref('runs', id);
+  const run = (await dbApi.getDocFromServer(runRef)).data();
+  if (!run || (run.planRevision || 0) !== revision) throw new Error('The plan changed. Reopen the editor and try again.');
+  const routes = list(await dbApi.getDocsFromServer(filter('routes', where('runId', id))))
+    .sort((a, b) => a.number - b.number);
+  if (!routes.length || routes.some(route => route.state !== 'draft')) {
+    throw new Error('You can edit a plan before any route is released.');
+  }
+  const byRoute = await Promise.all(routes.map(async route => {
+    const [manifest, contacts] = await Promise.all(['manifest', 'contacts'].map(name =>
+      dbApi.getDocFromServer(ref('routes', route.id, 'private', name))));
+    const details = manifest.data()?.boxes || {};
+    const emails = contacts.data()?.boxes || {};
+    return route.stops.filter(stop => stop.kind === 'delivery').flatMap(stop => stop.boxes.map(box => {
+      const contact = details[box.id];
+      const email = emails[box.id];
+      if (!contact?.name || !email) throw new Error('Some saved orders are missing customer details.');
+      return {...box, address: stop.address, point: stop.point || null, name: contact.name, email,
+        phone: contact.phone || '', instructions: contact.instructions || ''};
+    }));
+  }));
+  const boxes = byRoute.flat();
+  if (boxes.length !== run.boxCount || new Set(boxes.map(box => box.id)).size !== boxes.length) {
+    throw new Error('The saved order count has changed. Reopen the editor and try again.');
+  }
+  return {runRef, revision, boxes, routes};
+}
+
+function writeDraftRoutes(write, runId, routes, previous = new Map()) {
+  for (const {manifest, contacts, number, ...route} of routes) {
+    const existing = previous.get(number);
+    const routeRef = existing ? ref('routes', existing.id) : dbApi.doc(collection('routes'));
+    if (existing) write.update(routeRef, route);
+    else write.set(routeRef, {...route, number, runId, state: 'draft', driverUid: '', assignmentKey: ''});
+    write.set(ref('routes', routeRef.id, 'private', 'manifest'), manifest);
+    write.set(ref('routes', routeRef.id, 'private', 'contacts'), contacts);
+  }
+}
+
+async function replaceDraftPlan(saved, plan, settings) {
+  const {runRef, revision, routes} = saved;
+  const previous = new Map(routes.map(route => [route.number, route]));
+  const keptNumbers = new Set(plan.routes.map(route => route.number));
+  const removed = routes.filter(route => !keptNumbers.has(route.number));
+  await dbApi.runTransaction(db, async transaction => {
+    const [runSnap, ...routeSnaps] = await Promise.all([
+      transaction.get(runRef), ...routes.map(route => transaction.get(ref('routes', route.id)))
+    ]);
+    if (!runSnap.exists() || (runSnap.data().planRevision || 0) !== revision) {
+      throw new Error('The plan changed. Reopen the editor and try again.');
+    }
+    for (const [index, snap] of routeSnaps.entries()) {
+      const route = snap.data();
+      if (!route || route.state !== 'draft' || route.driverUid !== routes[index].driverUid
+          || route.assignmentKey !== routes[index].assignmentKey) {
+        throw new Error('A route or assignment changed. Review the run and try again.');
+      }
+    }
+    const claims = await Promise.all(removed.filter(route => route.driverUid).map(async route => {
+      const claim = await transaction.get(ref('runs', runRef.id, 'assignments', route.driverUid));
+      return claim.data()?.routeId === route.id ? claim.ref : null;
+    }));
+    transaction.update(runRef, {mode: plan.mode, planningSettings: settings, planRevision: revision + 1});
+    writeDraftRoutes(transaction, runRef.id, plan.routes, previous);
+    for (const route of removed) {
+      transaction.delete(ref('routes', route.id, 'private', 'manifest'));
+      transaction.delete(ref('routes', route.id, 'private', 'contacts'));
+      transaction.delete(ref('routes', route.id));
+    }
+    for (const claim of claims.filter(Boolean)) transaction.delete(claim);
+  });
 }
 
 function staffTools() {
