@@ -126,6 +126,11 @@ body[data-portal="driver"] button { min-height: 44px; }
 .staff-workspace > * { min-width: 0; }
 #run-summary { margin-top: 8px; }
 #allocation-access { margin-top: 4px; }
+.driver-paces { margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.driver-paces summary { cursor: pointer; font-weight: 650; }
+.driver-paces[open] summary { margin-bottom: 8px; }
+.driver-pace-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); gap: 8px 12px; }
+.driver-pace-fields label { margin-bottom: 0; }
 @media (max-width: 520px) {
   .staff-navigation a { flex-basis: calc(50% - 6px); }
 }

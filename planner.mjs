@@ -1,6 +1,8 @@
 export const DEPOT = 'Unit 1/12 Lyell St, Fyshwick ACT 2609';
 export const CAPACITY = 70;
 export const DEFAULT_STOP_MINUTES = 3;
+export const MAX_DRIVERS = 11;
+export const NORMAL_DRIVING_PACE = 100;
 const requiredColumns = ['name', 'order', 'box', 'address', 'phone', 'email', 'instructions'];
 const headers = {
   name: 'name', orderno: 'order', ordernumber: 'order',
@@ -193,8 +195,8 @@ async function timesFor(groups, options, useWarehouse) {
 }
 
 export async function planRun(boxes, options) {
-  if (!Number.isInteger(options.drivers) || options.drivers < 1 || options.drivers > 11) {
-    throw new Error('Enter a driver count between 1 and 11.');
+  if (!Number.isInteger(options.drivers) || options.drivers < 1 || options.drivers > MAX_DRIVERS) {
+    throw new Error('Enter a driver count between 1 and ' + MAX_DRIVERS + '.');
   }
   if (options.priority !== undefined && !Object.hasOwn(priorityScores, options.priority)) {
     throw new Error('Choose a planning priority.');
@@ -207,6 +209,11 @@ export async function planRun(boxes, options) {
   if (!Number.isSafeInteger(stopMinutes * Math.max(1, boxes.length) * 60)
       || !Number.isInteger(stopMinutes) || stopMinutes < 0) {
     throw new Error('Enter a whole number of minutes per stop.');
+  }
+  const {driverPaces} = options;
+  if (driverPaces !== undefined && (!Array.isArray(driverPaces) || driverPaces.length !== options.drivers
+      || Array.from(driverPaces).some(pace => !Number.isSafeInteger(pace) || pace < 1))) {
+    throw new Error('Enter a positive whole-number speed percentage for each planned driver.');
   }
   const groups = groupBoxes(boxes);
   return planStops(groups, {...options, capacity, stopSeconds: stopMinutes * 60}, Boolean(options.returnDepot));
@@ -264,6 +271,7 @@ async function planStops(groups, options, useWarehouse) {
 function assignStops(stops, options, useWarehouse, matrix, points) {
   const drafts = Array.from({length: options.drivers}, (_, index) => ({
     number: index + 1, current: 0, spare: options.capacity, deliveries: 0, seconds: 0, drivingSeconds: 0,
+    travelMultiplier: NORMAL_DRIVING_PACE / (options.driverPaces?.[index] ?? NORMAL_DRIVING_PACE),
     metres: 0, stops: [], boxes: {}, emails: {}, eventKinds: {}
   }));
   while (stops.length) {
@@ -273,10 +281,11 @@ function assignStops(stops, options, useWarehouse, matrix, points) {
         const reload = stop.boxes.length > route.spare;
         if (reload && (!options.reload || !useWarehouse)) continue;
         const firstDelivery = route.current === 0;
-        const driving = reload ? matrix[route.current][0] + matrix[0][stop.position]
-          : firstDelivery ? 0 : matrix[route.current][stop.position];
+        const driving = route.travelMultiplier * (reload ? matrix[route.current][0] + matrix[0][stop.position]
+          : firstDelivery ? 0 : matrix[route.current][stop.position]);
         const travel = driving + (reload ? RELOAD_SECONDS : 0);
-        const finish = route.seconds + travel + options.stopSeconds + (options.returnDepot ? matrix[stop.position][0] : 0);
+        const returnDrive = options.returnDepot ? matrix[stop.position][0] * route.travelMultiplier : 0;
+        const finish = route.seconds + travel + options.stopSeconds + returnDrive;
         const stopRank = options.priority === 'stops' ? route.deliveries : 0;
         if (!best || stopRank < best.stopRank || (stopRank === best.stopRank
             && (finish < best.finish || (finish === best.finish && travel < best.travel)))) {
@@ -312,8 +321,9 @@ function assignStops(stops, options, useWarehouse, matrix, points) {
   const active = drafts.filter(route => route.stops.length);
   const routes = active.map(route => {
     if (options.returnDepot) {
-      route.seconds += matrix[route.current][0];
-      route.drivingSeconds += matrix[route.current][0];
+      const driving = matrix[route.current][0] * route.travelMultiplier;
+      route.seconds += driving;
+      route.drivingSeconds += driving;
       addDepot(route, 'return', points[0]);
     }
     return {

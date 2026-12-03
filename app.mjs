@@ -1,5 +1,6 @@
 import {firebaseConfig, routingConfig} from './config.js';
-import {CAPACITY, DEFAULT_STOP_MINUTES, DEPOT, parseRows, planRun, validPoint} from './planner.mjs?v=planning-priority-14';
+import {CAPACITY, DEFAULT_STOP_MINUTES, DEPOT, MAX_DRIVERS, NORMAL_DRIVING_PACE,
+  parseRows, planRun, validPoint} from './planner.mjs?v=driver-pace-17';
 
 const app = document.querySelector('#app');
 const title = document.querySelector('#page-title');
@@ -194,6 +195,8 @@ function staffDesk(role) {
   const livePanel = document.querySelector('#live-panel');
   const routingToolsPanel = document.querySelector('#routing-tools');
   const planningForm = document.querySelector('#create-run');
+  const pacePanel = planningForm?.querySelector('#driver-paces');
+  const paceFields = planningForm ? [...planningForm.querySelectorAll('[name="driver-pace"]')] : [];
   const editTools = document.querySelector('#edit-plan-tools');
   const editPlan = document.querySelector('#edit-plan');
   const accessPanel = document.querySelector('#allocation-access');
@@ -256,6 +259,9 @@ function staffDesk(role) {
     const upload = planningForm;
     const updatePriorityHelp = () => localText('priority-help', planningPriorities[upload.elements.priority.value].help);
     upload.elements.priority.onchange = updatePriorityHelp;
+    upload.elements.drivers.addEventListener('input', updatePaceFields);
+    for (const field of paceFields) field.addEventListener('invalid', () => { pacePanel.open = true; });
+    updatePaceFields();
     editPlan.onclick = () => {
       const run = runs.find(candidate => candidate.id === activeRun);
       if (!run || !routes.length || routes.some(route => route.state !== 'draft')) return;
@@ -272,6 +278,11 @@ function staffDesk(role) {
       upload.elements.reload.checked = settings.reload;
       upload.elements['return-depot'].checked = settings.returnDepot;
       upload.elements.estimates.checked = settings.useEstimates;
+      for (const [index, field] of paceFields.entries()) {
+        field.value = settings.driverPaces?.[index] ?? NORMAL_DRIVING_PACE;
+      }
+      pacePanel.open = Boolean(settings.driverPaces);
+      updatePaceFields();
       updatePriorityHelp();
       updateEditPlan();
       upload.elements.drivers.focus();
@@ -290,6 +301,8 @@ function staffDesk(role) {
         reload: values.has('reload'),
         returnDepot: values.has('return-depot'), useEstimates: values.has('estimates')
       };
+      const driverPaces = values.getAll('driver-pace').map(Number);
+      if (driverPaces.some(pace => pace !== NORMAL_DRIVING_PACE)) settings.driverPaces = driverPaces;
       const target = editingRun;
       say(target ? 'Reading saved orders and replanning routes…' : 'Reading the workbook and planning routes…');
       const saved = target ? await loadDraftOrders(target.id, target.planRevision || 0) : null;
@@ -355,10 +368,20 @@ function staffDesk(role) {
     };
   }
 
+  function updatePaceFields() {
+    const count = planningForm.elements.drivers.valueAsNumber;
+    for (const [index, field] of paceFields.entries()) {
+      field.disabled = !(index < count);
+      field.parentElement.hidden = field.disabled;
+    }
+  }
+
   function resetPlanEditor() {
     if (!editingRun) return;
     editingRun = undefined;
     planningForm.reset();
+    pacePanel.open = false;
+    updatePaceFields();
     localText('priority-help', planningPriorities.finish.help);
   }
 
@@ -381,7 +404,10 @@ function staffDesk(role) {
     localText('run-summary', run
       ? run.boxCount + (run.boxCount === 1 ? ' box · ' : ' boxes · ')
         + run.stopCount + (run.stopCount === 1 ? ' address · ' : ' addresses · ') + travelModes[run.mode] : '');
-    if (activeRun === id) return;
+    if (activeRun === id) {
+      renderRoutePaces(run?.planningSettings?.driverPaces);
+      return;
+    }
     activeRun = id;
     resetPlanEditor();
     if (id) sessionStorage.setItem(runKey, id);
@@ -494,7 +520,15 @@ function staffDesk(role) {
     routeList.innerHTML = routes.length ? routes.map(route => routeCard(route, driverOptions)).join('') :
       '<section class="card"><p class="muted">' + (activeRun ? 'Waiting for routes in this run…'
         : page === 'routing' ? 'Upload a workbook to see planned routes here.' : 'Select a delivery run to get started.') + '</p></section>';
+    renderRoutePaces(runs.find(run => run.id === activeRun)?.planningSettings?.driverPaces);
     renderProgress();
+  }
+
+  function renderRoutePaces(paces) {
+    for (const node of routeList.querySelectorAll('[data-pace-route]')) {
+      const pace = paces?.[Number(node.dataset.paceRoute) - 1];
+      node.textContent = Number.isInteger(pace) && pace !== NORMAL_DRIVING_PACE ? ' · ' + pace + '% driving pace' : '';
+    }
   }
 
   function routeCard(route, drivers) {
@@ -541,9 +575,10 @@ function staffDesk(role) {
     const next = page === 'routing' ? '<p><a href="#allocation">Go to run allocation</a></p>' : '';
     const allocationStops = page === 'allocation' ? '<p class="muted">'
       + esc(route.stops[0]?.address || '') + '</p>' : '';
+    const pace = page === 'routing' || page === 'allocation' ? '<span data-pace-route="' + esc(route.number) + '"></span>' : '';
     return '<details class="card route-card" data-route="' + esc(route.id) + '"' + (opened.has(route.id) ? ' open' : '')
       + '><summary>Route ' + route.number + (page === 'routing' ? '' : ' · ' + esc(driverName)) + ' · ' + overview + ' · '
-      + duration(route.seconds) + ' (h:mm) ' + status(routeStates[route.state], route.state) + '</summary>'
+      + duration(route.seconds) + ' (h:mm)' + pace + ' ' + status(routeStates[route.state], route.state) + '</summary>'
       + readiness + allocationStops + buttons + customerDetails + preview + next + '</details>';
   }
 
@@ -661,7 +696,7 @@ function routingTools() {
     + '<div id="new-run-fields"><label>Run name <input name="run-name" maxlength="100" placeholder="Optional"></label>'
     + '<label>Excel workbook <input name="workbook" type="file" accept=".xlsx"></label>'
     + '<p><a href="' + esc(templateUrl) + '" download>Download Excel template</a></p></div>'
-    + '<label>Available drivers <input name="drivers" type="number" min="1" max="11" value="10" required></label>'
+    + '<label>Available drivers <input name="drivers" type="number" min="1" max="' + MAX_DRIVERS + '" value="10" required></label>'
     + '<label>Vehicle capacity (boxes per load) <input name="capacity" type="number" min="1" step="1" value="'
     + CAPACITY + '" required></label>'
     + '<label>Minutes per stop <input name="stop-minutes" type="number" min="0" step="1" value="'
@@ -670,6 +705,12 @@ function routingTools() {
     + Object.entries(planningPriorities).map(([value, option]) =>
       '<option value="' + value + '">' + esc(option.label) + '</option>').join('') + '</select></label>'
     + '<p id="priority-help" class="muted">' + esc(planningPriorities.finish.help) + '</p>'
+    + '<details id="driver-paces" class="driver-paces"><summary>Driver speed adjustments</summary>'
+    + '<p class="muted">100% uses the usual driving estimate. At 80%, a 40-minute drive is planned as 50 minutes. '
+    + 'Match drivers to these route numbers in Run allocation.</p><div class="driver-pace-fields">'
+    + Array.from({length: MAX_DRIVERS}, (_, index) => '<label>Route ' + (index + 1) + ' driving speed (%)'
+      + '<input name="driver-pace" type="number" min="1" step="1" value="' + NORMAL_DRIVING_PACE + '" required></label>').join('')
+    + '</div></details>'
     + '<label><input type="checkbox" name="reload">Allow Fyshwick reloads</label>'
     + '<label><input type="checkbox" name="return-depot">Finish at the warehouse</label>'
     + '<label><input type="checkbox" name="estimates">Allow estimated travel times</label>'
