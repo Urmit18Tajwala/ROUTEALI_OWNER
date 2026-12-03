@@ -21,6 +21,10 @@ const planningPriorities = {
 };
 const clock = new Intl.DateTimeFormat('en-AU', {timeZone: 'Australia/Sydney', dateStyle: 'medium', timeStyle: 'short'});
 const time = date => date ? clock.format(date) : '';
+const duration = seconds => {
+  const minutes = Math.ceil(seconds / 60);
+  return Math.floor(minutes / 60) + ':' + String(minutes % 60).padStart(2, '0');
+};
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 })[char]);
@@ -279,12 +283,12 @@ function staffDesk(role) {
       await batch.commit();
       if (active) {
         const {longestSeconds, drivingSeconds, spreadSeconds, stopSpread} = plan.metrics;
-        const balance = priority === 'stops' ? stopSpread + (stopSpread === 1 ? ' stop' : ' stops')
-          : Math.ceil(spreadSeconds / 60) + ' min';
+        const balance = priority === 'stops' ? 'Stop count gap ' + stopSpread
+          : 'Route duration gap ' + duration(spreadSeconds);
         say('Run created. ' + planningPriorities[priority].label + ' · '
-          + Math.ceil(longestSeconds / 60) + ' min longest route · '
-          + Math.ceil(drivingSeconds / 60) + ' min total driving · '
-          + balance + ' difference between routes. Assign drivers in Run allocation.');
+          + 'Longest route ' + duration(longestSeconds) + ' · '
+          + 'Total driving ' + duration(drivingSeconds) + ' · '
+          + balance + '. Assign drivers in Run allocation.');
       }
     });
     upload.onsubmit = event => { event.preventDefault(); create(event.submitter); };
@@ -483,7 +487,7 @@ function staffDesk(role) {
       + esc(route.stops[0]?.address || '') + '</p>' : '';
     return '<details class="card route-card" data-route="' + esc(route.id) + '"' + (opened.has(route.id) ? ' open' : '')
       + '><summary>Route ' + route.number + (page === 'routing' ? '' : ' · ' + esc(driverName)) + ' · ' + overview + ' · '
-      + Math.ceil(route.seconds / 60) + ' min ' + status(routeStates[route.state], route.state) + '</summary>'
+      + duration(route.seconds) + ' (h:mm) ' + status(routeStates[route.state], route.state) + '</summary>'
       + readiness + allocationStops + buttons + customerDetails + preview + next + '</details>';
   }
 
